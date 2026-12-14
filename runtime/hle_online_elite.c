@@ -406,8 +406,8 @@ static void time_probe_install(void) {
 
 /* ---- (probe, SSBU_TOURNEY_PROBE=1) the tourney's "my match" check, main+0x172bcc0 (13.0.5) ----
  * check(st = tourney scene+0x540, the status's copy): the local user's account key, the u64 at +0x28 of the selected
- * user record ([main+0x593b580]: the selected index at +0x7300, -1 the first record, else record 1 + index, 0xcc0
- * apart), is looked for among the status's players (vector at st+0x28, 0x330 apart: +0 the u32 id, +8 the u64
+ * user record ([[main+0x593b580]], as the game reads it at 0x172bcd0: the selected index at +0x7300, -1 the first
+ * record, else record 1 + index, 0xcc0 apart), is looked for among the status's players (vector at st+0x28, 0x330 apart: +0 the u32 id, +8 the u64
  * account); the match holding that player's id (vector at st+0x10, 0x40 apart: +8 its round, +0x28 its ids) must be in
  * round D (st+9). Logged: the key, each player's id and account, the result: what the server must answer. */
 #define TOURNEY_CHECK 0x172bcc0ull
@@ -417,7 +417,9 @@ static void tourney_check(Cpu *c) {
     char line[1024];
     int n = 0;
     u64 users = 0, rec = 0, key = 0;
-    if (lua_ok(rt_module_main.base + 0x593b580, 8)) users = *P(u64, rt_module_main.base + 0x593b580);
+    u64 slot = 0;   /* (main+0x593b580 is a GOT slot: it holds the variable's address, the variable the table's) */
+    if (lua_ok(rt_module_main.base + 0x593b580, 8)) slot = *P(u64, rt_module_main.base + 0x593b580);
+    if (slot && lua_ok(slot, 8)) users = *P(u64, slot);
     if (users && lua_ok(users + 0x7300, 4)) {
         int idx = *P(int, users + 0x7300);
         rec = idx == -1 ? users : users + 0xcc0 + 0xcc0ull * (u64)(unsigned)idx;
