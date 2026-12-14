@@ -151,10 +151,227 @@ static void msg_lookup(Cpu *c, int get) {
 static void msg_get(Cpu *c) { msg_lookup(c, 1); }
 static void msg_has(Cpu *c) { msg_lookup(c, 0); }
 
+/* ---- (probe, SSBU_LUA_PROBE=1) the menu scripts' calls of the game's functions (prg_func.*, actor:*, ...) ----
+ * Online > Tourney's "This service is not active" (pop_online_service_error) is opened by a menu script: the label's
+ * lookup came from main+0x1eef640 <- main+0x32f1bb0 <- main+0x33671a0 (a function the scripts call) <- main+0x38fb8d0,
+ * the Lua VM's call of a C function (Lua 5.3's luaD_precall(L, func, nresults): it calls a C function itself, then
+ * leaves its results from func on). The probe hooks that and logs each C function the scripts call, by the name the
+ * calling script used (read from its bytecode: the GETTABLE / SELF / GETTABUP that loaded the function), its arguments
+ * and its first result: the first call of each, and every call of a name holding SSBU_LUA_WATCH (comma-separated).
+ * SSBU_LUA_FORCE=<name>=<0|1>[,...] replaces a yes/no answer of the function of that name (its whole name, or the part
+ * after the last . or :), to see what the menu does next; its first 20 forced calls are logged.
+ * Lua 5.3, 64-bit (as SSBU Arena's competitive.c reads it): lua_State top +0x10, ci +0x20, stack +0x38; CallInfo func
+ * +0, savedpc +0x28; TValue 16 bytes, tag at +8 (1 bool, 3 float, 0x13 integer, 0x44/0x54 string, 0x16 light C
+ * function, 0x66 C closure (f at +0x18), 0x46 Lua closure (Proto at +0x18; Proto k +0x30); TString text at +0x18. */
+#define LUA_PRECALL 0x71038fb8d0ull
+static u64 lua_precall_original;
+static char lua_watch[256], lua_force[256];
+static volatile long lua_logged;
+static int lua_ok(u64 a, u64 n) { u64 v; return a && kernel_read64(a & ~7ull, &v) && kernel_read64((a + n - 1) & ~7ull, &v); }
+static const char *lua_str(u64 tv, char *out, size_t n) {   /* a string TValue's text, or NULL */
+    int tag = *P(int, tv + 8);
+    if (tag != 0x44 && tag != 0x54) return NULL;
+    u64 ts = *P(u64, tv);
+    if (!lua_ok(ts, 0x18 + 1)) return NULL;
+    size_t i = 0;
+    for (; i + 1 < n && lua_ok(ts + 0x18 + i, 1); i++) {
+        char ch = *P(const char, ts + 0x18 + i);
+        if (!ch) break;
+        out[i] = (ch >= 32 && ch < 127) ? ch : '?';
+    }
+    out[i] = 0;
+    return out;
+}
+static void lua_value(u64 tv, char *out, size_t n) {
+    char t[64];
+    int tag = *P(int, tv + 8);
+    if (tag == 0) snprintf(out, n, "nil");
+    else if (tag == 1) snprintf(out, n, "%s", *P(int, tv) ? "true" : "false");
+    else if (tag == 0x13) snprintf(out, n, "%lld", (long long)*P(i64, tv));
+    else if (tag == 3) snprintf(out, n, "%g", (double)*P(float, tv));   /* (the game's Lua numbers are 4-byte floats) */
+    else if (lua_str(tv, t, sizeof t)) snprintf(out, n, "\"%s\"", t);
+    else snprintf(out, n, "(type %#x)", tag);
+}
+/* The name the calling Lua function used for the function it calls: table.name or table:name, read off its bytecode,
+ * from the CALL back to the instruction that last wrote the called register (a GETTABUP, GETTABLE or SELF that names
+ * it; anything else, or a jump in between, and the name is not known: 0). */
+static int lua_name(u64 L, char *out, size_t n) {
+    snprintf(out, n, "?");
+    u64 ci = *P(u64, L + 0x20);
+    if (!lua_ok(ci, 0x30)) return 0;
+    u64 cf = *P(u64, ci);
+    if (!lua_ok(cf, 16) || *P(int, cf + 8) != 0x46) return 0;   /* (called from C, not from a script) */
+    u64 cl = *P(u64, cf), pc = *P(u64, ci + 0x28);
+    if (!lua_ok(cl, 0x20)) return 0;
+    u64 pr = *P(u64, cl + 0x18);
+    if (!lua_ok(pr, 0x40)) return 0;
+    int sizek = *P(int, pr + 0x14), sizecode = *P(int, pr + 0x18);
+    u64 k = *P(u64, pr + 0x30), code = *P(u64, pr + 0x38);
+    if (sizecode <= 0 || !lua_ok(code, 4) || pc < code + 4 || pc > code + 4ull * (u64)sizecode || !lua_ok(pc - 4, 4)) return 0;
+    u32 call = *P(u32, pc - 4);
+    if ((call & 63) != 36 && (call & 63) != 37) return 0;   /* CALL, TAILCALL */
+    u32 a = call >> 6 & 255;
+    char key[64] = "", base[64] = "";
+    int sep = '.';
+    for (u64 at = pc - 8, steps = 0; at >= code && steps < 40; at -= 4, steps++) {
+        u32 w = *P(u32, at), op = w & 63, wa = w >> 6 & 255, b = w >> 23 & 511, c = w >> 14 & 511;
+        if (op == 30 || op == 31 || op == 32 || op == 33 || op == 34 || op == 35 || op >= 39) return 0;   /* jumps, tests, loops, CLOSURE.. */
+        if (op == 12 && wa + 1 == a) return 0;                    /* (SELF also writes A + 1) */
+        if (op == 4 && a >= wa && a <= wa + b) return 0;          /* LOADNIL A..A+B */
+        if (op == 36 && a >= wa && (c == 0 || a <= wa + c - 2)) return 0;   /* an earlier CALL's results */
+        if (wa != a) continue;
+        if (op == 8 || op == 9 || op == 10 || op == 37 || op == 38) continue;   /* SETTABUP/SETUPVAL/SETTABLE/TAILCALL/RETURN: no write */
+        if (op != 6 && op != 7 && op != 12) return 0;            /* written by something else: not a name */
+        if (!(c >= 256 && (int)(c - 256) < sizek && lua_ok(k + 16 * (c - 256), 16) && lua_str(k + 16 * (c - 256), key, sizeof key))) return 0;
+        if (op == 12) sep = ':';
+        if (op != 6) {   /* the table: the GETTABUP that loaded register b, if it is just before */
+            for (u64 bt = at - 4, st = 0; bt >= code && st < 16; bt -= 4, st++) {
+                u32 x = *P(u32, bt), xc = x >> 14 & 511;
+                if ((x >> 6 & 255) != b) continue;
+                if ((x & 63) == 6 && xc >= 256 && (int)(xc - 256) < sizek) lua_str(k + 16 * (xc - 256), base, sizeof base);
+                break;
+            }
+        }
+        snprintf(out, n, "%s%s%s", base, base[0] ? (sep == ':' ? ":" : ".") : "", key);
+        return 1;
+    }
+    return 0;
+}
+static int lua_listed(const char *list, const char *name, int exact, int *value) {
+    /* name in list (item[=value],...): holding the item (exact: its whole name, or its part after the last . or :) */
+    const char *last = name + strlen(name);
+    while (last > name && last[-1] != '.' && last[-1] != ':') last--;
+    const char *p = list;
+    while (p && *p) {
+        const char *e = strchr(p, ','), *end = e ? e : p + strlen(p);
+        const char *eq = memchr(p, '=', (size_t)(end - p));
+        size_t len = (size_t)((eq ? eq : end) - p);
+        char item[96];
+        if (len && len < sizeof item) {
+            memcpy(item, p, len);
+            item[len] = 0;
+            if (exact ? (!strcmp(name, item) || !strcmp(last, item)) : strstr(name, item) != NULL) { if (value) *value = eq ? atoi(eq + 1) : 1; return 1; }
+        }
+        p = e ? e + 1 : NULL;
+    }
+    return 0;
+}
+/* x0 a lua_State, x1 a slot of its stack: checked (a recent state's memory once, then its stack's bounds), so a wrong
+ * guess of this function's arguments passes every call through instead of reading where it should not */
+static int lua_state_ok(u64 L, u64 func) {
+    static u64 known[16];
+    static volatile long next;
+    int ok = 0;
+    for (int i = 0; i < 16; i++) if (known[i] == L) { ok = 1; break; }
+    if (!ok) {
+        if (!lua_ok(L, 0x40)) return 0;
+        known[next++ & 15] = L;
+    }
+    u64 stack = *P(u64, L + 0x38), last = *P(u64, L + 0x30);   /* (stack_last = the end - EXTRA_STACK (5 slots)) */
+    return stack && func >= stack && func < last + 16 * 5 && !((func - stack) & 15);
+}
+/* The C functions seen, under a lock: key (a light C function's address, or a C closure's own address: bindings
+ * share one function among closures), its name once read (until then retried on later calls) and what to do. */
+typedef struct LuaSeen { u64 key, fn; char name[72]; u8 named, tries, watch, force; u32 forced_logs; } LuaSeen;   /* force 0 no, 1 false, 2 true */
+static LuaSeen lua_seen[4096];
+static SRWLOCK lua_lock = SRWLOCK_INIT;
+static void lua_precall(Cpu *c) {
+    u64 L = c->x[0], func = c->x[1], lr = c->x[30];
+    if (!lua_state_ok(L, func)) {
+        static volatile long odd;
+        if (odd++ < 3) fprintf(stderr, "[lua] main+0x38fb8d0 called with x0 %#llx, x1 %#llx: not a Lua state and a slot of its stack; passed through\n",
+                               (unsigned long long)L, (unsigned long long)func);
+        c->x[30] = lr; rt_lookup(lua_precall_original)(c); return;
+    }
+    int tag = *P(int, func + 8);
+    if (tag != 0x16 && tag != 0x66) { c->x[30] = lr; rt_lookup(lua_precall_original)(c); return; }   /* light C function, C closure */
+    u64 key = *P(u64, func), fn = key;
+    if (tag == 0x66) fn = lua_ok(key, 0x20) ? *P(u64, key + 0x18) : 0;
+    u64 slot = (key * 0x9e3779b97f4a7c15ull) >> 52;
+    LuaSeen e = {0};
+    int fresh = 0, found = 0;
+    AcquireSRWLockShared(&lua_lock);
+    for (int i = 0; i < 64; i++, slot = (slot + 1) & 4095) {
+        if (lua_seen[slot].key == key) { e = lua_seen[slot]; found = 1; break; }
+        if (!lua_seen[slot].key) break;
+    }
+    ReleaseSRWLockShared(&lua_lock);
+    if (!found || (!e.named && e.tries < 30)) {   /* (not seen, or not named yet: read the name now) */
+        char name[72];
+        int named = lua_name(L, name, sizeof name), force_to = 0;
+        AcquireSRWLockExclusive(&lua_lock);
+        slot = (key * 0x9e3779b97f4a7c15ull) >> 52;
+        LuaSeen *s = NULL;
+        for (int i = 0; i < 64; i++, slot = (slot + 1) & 4095) {
+            if (lua_seen[slot].key == key || !lua_seen[slot].key) { s = &lua_seen[slot]; break; }
+        }
+        if (s) {
+            if (!s->key) { s->key = key; s->fn = fn; fresh = 1; }
+            if (named && !s->named) {
+                s->named = 1;
+                memcpy(s->name, name, sizeof name);
+                s->watch = lua_watch[0] && lua_listed(lua_watch, name, 0, NULL);
+                s->force = lua_force[0] && lua_listed(lua_force, name, 1, &force_to) ? (force_to ? 2 : 1) : 0;
+                fresh = 1;   /* (logged once named) */
+            } else if (!s->named) {
+                s->tries++;
+                memcpy(s->name, name, sizeof name);
+            }
+            e = *s;
+        }
+        ReleaseSRWLockExclusive(&lua_lock);
+        if (!s) snprintf(e.name, sizeof e.name, "?");
+    }
+    int watched = e.watch, force = e.force;
+    char args[200] = "";
+    if (fresh || watched) {
+        u64 top = *P(u64, L + 0x10);
+        size_t at = 0;
+        for (u64 v = func + 16; v < top && v < func + 16 * 5 && at < sizeof args - 40; v += 16) {
+            char one[80];
+            lua_value(v, one, sizeof one);
+            at += (size_t)snprintf(args + at, sizeof args - at, "%s%s", at ? ", " : "", one);
+        }
+    }
+    u64 off = func - *P(u64, L + 0x38);
+    int nres = (int)c->x[2];
+    c->x[30] = lr;
+    rt_lookup(lua_precall_original)(c);
+    if (!(fresh || watched || force)) return;
+    u64 res = *P(u64, L + 0x38) + off;   /* (the results start at the function's slot; the stack may have moved) */
+    char r[96] = "(no result asked)";
+    if (nres != 0) lua_value(res, r, sizeof r);
+    char where[96];
+    if (force && nres != 0 && *P(int, res + 8) == 1) {
+        int was = *P(int, res) != 0;
+        *P(int, res) = force == 2;
+        u32 logs = 0;
+        AcquireSRWLockExclusive(&lua_lock);
+        for (int i = 0; i < 64; i++) { u64 sl = ((key * 0x9e3779b97f4a7c15ull) >> 52) + i & 4095; if (lua_seen[sl].key == key) { logs = lua_seen[sl].forced_logs++; break; } }
+        ReleaseSRWLockExclusive(&lua_lock);
+        if (logs >= 20) return;
+        fprintf(stderr, "[lua] %s(%s) -> %s, FORCED to %s (SSBU_LUA_FORCE)%s\n", e.name, args, was ? "true" : "false", force == 2 ? "true" : "false",
+                logs == 19 ? "; its later calls are forced without a line" : "");
+    } else if ((fresh && lua_logged++ < 4000) || watched) {
+        fprintf(stderr, "[lua] %s(%s) -> %s   [%s%s]\n", e.name, args, r, rt_describe(fn, where, sizeof where), tag == 0x66 ? ", a closure" : "");
+    } else return;
+    fflush(stderr);
+}
+static void lua_probe_install(void) {
+    const char *on = getenv("SSBU_LUA_PROBE"), *w = getenv("SSBU_LUA_WATCH"), *f = getenv("SSBU_LUA_FORCE");
+    if (!(on && !strcmp(on, "1")) && !(f && *f)) return;
+    if (w) snprintf(lua_watch, sizeof lua_watch, "%s", w);
+    if (f) snprintf(lua_force, sizeof lua_force, "%s", f);
+    lua_precall_original = rt_hook_function(LUA_PRECALL, rt_native(lua_precall, "Lua: a C function's call (probe)"));
+    fprintf(stderr, "[lua] SSBU_LUA_PROBE: %s%s%s%s%s\n", lua_precall_original ? "the scripts' calls of C functions are logged" :
+            "main+0x38fb8d0 could not be hooked: no probe", lua_watch[0] ? "; every call of " : "", lua_watch, lua_force[0] ? "; forced: " : "", lua_force);
+}
+
 void service_probe_install(void) {
     static int done;
     if (done) return;
     done = 1;
+    lua_probe_install();
     const char *mp = getenv("SSBU_MSG_PROBE");
     if (mp && !strcmp(mp, "1")) {
         msg_trace = getenv("SSBU_MSG_TRACE");
