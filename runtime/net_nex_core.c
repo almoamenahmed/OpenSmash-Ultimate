@@ -1264,25 +1264,42 @@ static uint32_t ds_95(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
  * SSBU_T201=<n>: each call is logged with its parameters whole and answered with n zero bytes (0: an empty answer);
  * SSBU_T201_<method>=<hex>: that method answered with these bytes instead. Unset: not implemented, as ever.
  * SSBU_T201=auto: each answered in the form the game reads (SSBU_T201_JOIN=<n>: what 9, joining, answers). */
-/* SSBU_T201_NOTIFY=<types> ("201000-201015", "201001,201005": at most 64) sent one every SSBU_T201_NOTIFY_GAP seconds
- * (default 5) from 5 s after joining: notification {source: the player, type, param1: the event, param2: 1,
- * text "", param3: 0}. A probe, for one player. */
-static struct { uint64_t pid, event; double next; uint32_t types[64]; int n, at, on; } t201_probe;
-static void t201_probe_start(NexServer *s, uint64_t pid, uint64_t event) {
-    const char *v = getenv("SSBU_T201_NOTIFY");
-    memset(&t201_probe, 0, sizeof t201_probe);
-    while (v && *v && t201_probe.n < 64) {
+/* SSBU_T201_NOTIFY: notifications sent to the player once joined, one every SSBU_T201_NOTIFY_GAP seconds (default 5),
+ * the first 5 s after joining. A comma-separated list (at most 64) of TYPE[-TYPE2][:P1[:P2[:P3]]]: notification
+ * {source: the player, TYPE, param1 P1 (default: the event), param2 P2 (default 1), text "", param3 P3 (default 0)};
+ * e.g. "201000:7:0,201000:7:1" ("201000::0": param1 the event). (The game's listener takes types 201000-201999: param1 a match id, param2 a state
+ * byte, the first one taken only with param2 0.) A probe, for one player. */
+typedef struct { uint32_t type; uint64_t p1, p2, p3; } T201Push;
+static struct { uint64_t pid, event; double next; T201Push item[64]; int n, at, on; } t201_probe;
+static int t201_parse_notify(const char *v, uint64_t event) {
+    int n = 0;
+    while (v && *v && n < 64) {
         char *e;
         unsigned long a = strtoul(v, &e, 10), b = a;
         if (e == v) break;
         if (*e == '-') { const char *f = e + 1; b = strtoul(f, &e, 10); if (e == f) b = a; }
-        for (unsigned long t = a; t <= b && t201_probe.n < 64; t++) t201_probe.types[t201_probe.n++] = (uint32_t)t;
-        v = *e == ',' ? e + 1 : e;
+        uint64_t p[3] = {event, 1, 0};
+        for (int i = 0; i < 3 && *e == ':'; i++) {
+            const char *f = e + 1;
+            unsigned long long x = strtoull(f, &e, 0);
+            if (e != f) p[i] = x;   /* (an empty field keeps its default: "201000::0") */
+        }
+        for (unsigned long t = a; t <= b && n < 64; t++) {
+            t201_probe.item[n].type = (uint32_t)t;
+            t201_probe.item[n].p1 = p[0]; t201_probe.item[n].p2 = p[1]; t201_probe.item[n].p3 = p[2];
+            n++;
+        }
         if (*e != ',') break;
+        v = e + 1;
     }
+    return n;
+}
+static void t201_probe_start(NexServer *s, uint64_t pid, uint64_t event) {
+    memset(&t201_probe, 0, sizeof t201_probe);
+    t201_probe.n = t201_parse_notify(getenv("SSBU_T201_NOTIFY"), event);
     if (!t201_probe.n) return;
     t201_probe.pid = pid; t201_probe.event = event; t201_probe.on = 1; t201_probe.next = s->now + 5;
-    nex_log(s, 1, "201 probe: %d notification type(s) from %u to send pid %llu, event %llu", t201_probe.n, t201_probe.types[0],
+    nex_log(s, 1, "201 probe: %d notification(s) from type %u to send pid %llu, event %llu", t201_probe.n, t201_probe.item[0].type,
             (unsigned long long)pid, (unsigned long long)event);
 }
 static void t201_probe_tick(NexServer *s) {
@@ -1290,10 +1307,12 @@ static void t201_probe_tick(NexServer *s) {
     if (t201_probe.at >= t201_probe.n) { t201_probe.on = 0; nex_log(s, 1, "201 probe: all sent"); return; }
     const char *g = getenv("SSBU_T201_NOTIFY_GAP");
     double gap = g && *g ? atof(g) : 5;
-    uint32_t type = t201_probe.types[t201_probe.at++];
-    nex_notify(s, &t201_probe.pid, 1, type, t201_probe.pid, t201_probe.event, 1, "", 0);
-    nex_log(s, 1, "201 probe: notification %u sent (%d of %d; next in %.0f s)", type, t201_probe.at, t201_probe.n, gap > 0 ? gap : 5);
-    t201_probe.next = s->now + (gap > 0 ? gap : 5);
+    if (!(gap > 0)) gap = 5;
+    const T201Push *it = &t201_probe.item[t201_probe.at++];
+    nex_notify(s, &t201_probe.pid, 1, it->type, t201_probe.pid, it->p1, it->p2, "", it->p3);
+    nex_log(s, 1, "201 probe: notification %u (param1 %llu, param2 %llu, param3 %llu) sent (%d of %d; next in %.0f s)", it->type,
+            (unsigned long long)it->p1, (unsigned long long)it->p2, (unsigned long long)it->p3, t201_probe.at, t201_probe.n, gap);
+    t201_probe.next = s->now + gap;
 }
 static int hex_nibble(char ch) {
     return ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
