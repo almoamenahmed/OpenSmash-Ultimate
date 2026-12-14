@@ -89,10 +89,83 @@ static void service_open(Cpu *c) {
         fflush(stderr);
     }
 }
+/* ---- (probe, SSBU_MSG_PROBE=1) which text labels the menus look up, and who asks ----
+ * main+0x37a4450 (a label's text) and main+0x37a4570 (whether a label exists) take the label, a C string, in x1
+ * (hle_fighter_registry.c NM_MSG_GET / NM_MSG_HAS). The probe logs each label the first time it is asked, with the
+ * caller's address; SSBU_MSG_TRACE=<text> also logs the call chain (the guest frames, through x29) of every lookup of
+ * a label holding that text, e.g. the popup's label once the first run has shown it. Whether the popup's text comes
+ * through these two at all is not known yet: that is what the first run tells. */
+#define MSG_GET 0x71037a4450ull
+#define MSG_HAS 0x71037a4570ull
+static u64 msg_original[2];
+static const char *msg_trace;
+static u32 msg_seen[8192];
+static volatile long msg_logged;
+static int msg_label(u64 at, char *out, size_t n) {
+    u64 w;
+    if (!at || !kernel_read64(at & ~7ull, &w)) return 0;
+    size_t i = 0;
+    for (; i + 1 < n; i++) {
+        u64 a = at + i;
+        if ((a & 7) == 0 && !kernel_read64(a, &w)) break;
+        char ch = *P(const char, a);
+        if (!ch) break;
+        out[i] = (ch >= 32 && ch < 127) ? ch : '?';
+    }
+    out[i] = 0;
+    return i > 0;
+}
+static void msg_lookup(Cpu *c, int get) {
+    u64 label = c->x[1], lr = c->x[30], fp = c->x[29];
+    rt_lookup(msg_original[get])(c);   /* (not rt_call, which zeroes x30: the next hook and the game keep the caller) */
+    char s[100], where[96];
+    if (!msg_label(label, s, sizeof s)) return;
+    u32 h = 0x811c9dc5u;
+    for (const char *q = s; *q; q++) h = (h ^ (u8)*q) * 0x01000193u;
+    h |= 1;
+    u32 slot = h & (sizeof msg_seen / sizeof msg_seen[0] - 1);
+    int fresh = 0;
+    for (u32 k = 0; k < 64; k++, slot = (slot + 1) & (sizeof msg_seen / sizeof msg_seen[0] - 1)) {
+        if (msg_seen[slot] == h) break;
+        if (!msg_seen[slot]) { msg_seen[slot] = h; fresh = 1; break; }
+    }
+    int traced = msg_trace && *msg_trace && strstr(s, msg_trace);
+    if ((fresh && msg_logged++ < 20000) || traced) {
+        fprintf(stderr, "[msg] %s %s, by %s%s\n", get ? "text of" : "exists?", s, lr ? rt_describe(lr - 4, where, sizeof where) : "(a native caller)",
+                get ? "" : (c->x[0] & 1 ? " -> yes" : " -> no"));
+        fflush(stderr);
+    }
+    if (traced) {
+        static volatile long traces;
+        if (traces++ < 40) {
+            u64 ret;
+            for (int d = 0; d < 20 && fp && kernel_read64(fp + 8, &ret) && ret; d++) {
+                fprintf(stderr, "[msg]   <- %s\n", rt_describe(ret - 4, where, sizeof where));
+                if (!kernel_read64(fp, &fp)) break;
+            }
+            rt_backtrace();
+            fflush(stderr);
+        }
+    }
+}
+static void msg_get(Cpu *c) { msg_lookup(c, 1); }
+static void msg_has(Cpu *c) { msg_lookup(c, 0); }
+
 void service_probe_install(void) {
     static int done;
     if (done) return;
     done = 1;
+    const char *mp = getenv("SSBU_MSG_PROBE");
+    if (mp && !strcmp(mp, "1")) {
+        msg_trace = getenv("SSBU_MSG_TRACE");
+        msg_original[1] = rt_hook_function(MSG_GET, rt_native(msg_get, "message label text (probe)"));
+        msg_original[0] = rt_hook_function(MSG_HAS, rt_native(msg_has, "message label exists (probe)"));
+        fprintf(stderr, "[msg] SSBU_MSG_PROBE=1: label text %s, label exists %s%s%s\n", msg_original[1] ? "logged" : "NOT HOOKED",
+                msg_original[0] ? "logged" : "NOT HOOKED", msg_trace && *msg_trace ? "; call chains of labels holding " : "",
+                msg_trace && *msg_trace ? msg_trace : "");
+        if (!msg_original[1]) msg_original[1] = MSG_GET;
+        if (!msg_original[0]) msg_original[0] = MSG_HAS;
+    }
     const char *on = getenv("SSBU_SERVICE_PROBE"), *f = getenv("SSBU_SERVICE_FORCE");
     if (!on || strcmp(on, "1")) return;
     if (f && *f) service_force = (int)strtol(f, NULL, 0);

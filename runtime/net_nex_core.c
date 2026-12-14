@@ -1042,6 +1042,63 @@ static uint32_t ut_integer_settings(NexServer *s, NexConn *c, NexIn *in, NexOut 
     no_u32(out, 0);
     return 0;
 }
+/* 110/11 GetGameEvents (SSBU's own; param struct {u32, String locale}) -> List<GameEvent>: empty, unless
+ * SSBU_TOURNEY_EVENTS is set (a probe for Online > Tourney, which says "This service is not active" without asking
+ * the server anything, so it decides from what it took at the start; this list is a candidate). The value is the
+ * kinds to send, e.g. "4", "0-7" or "1,4,9": one event per kind, every unnamed number of the event and its one period
+ * set to that kind, open from 2000-01-01 to 2099-12-31 (the game's clock reads a fixed 2023 date during online fights,
+ * hle_rb_core.c rb_net_fixed_clock, so a window around today would be over then). Layout (kinnay's wiki,
+ * Utility-Protocol-(SSBU)): GameEvent {u32, u32, u16, String, String, DateTime x4, Map<String,Variant>,
+ * Map<String,List<Variant>>, List<GameEventPeriod>}; GameEventPeriod {u32, u32, DateTime x2, Map<String,Variant>,
+ * Map<String,List<Variant>>, u32}. Every field's meaning is unknown; struct version 0 is a guess (that of 110/9's). */
+static uint64_t nex_date(int y, int mo, int d, int h, int mi, int sec) {
+    return (uint64_t)y << 26 | (uint64_t)mo << 22 | (uint64_t)d << 17 | (uint64_t)h << 12 | (uint64_t)mi << 6 | (uint64_t)sec;
+}
+static int tourney_event_kinds(const char *v, uint32_t *kinds, int max) {
+    int n = 0;
+    while (v && *v && n < max) {
+        char *e;   /* (decimal, or hex with 0x: "08" is 8) */
+        unsigned long a = strtoul(v, &e, (v[0] == '0' && (v[1] | 32) == 'x') ? 16 : 10), b = a;
+        if (e == v) break;
+        if (*e == '-') { const char *f = e + 1; b = strtoul(f, &e, (f[0] == '0' && (f[1] | 32) == 'x') ? 16 : 10); if (e == f) b = a; }
+        for (unsigned long k = a; k <= b && n < max; k++) kinds[n++] = (uint32_t)k;
+        v = *e == ',' ? e + 1 : e;
+        if (*e != ',') break;
+    }
+    return n;
+}
+static uint32_t ut_game_events(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
+    (void)c; (void)in;
+    const char *v = getenv("SSBU_TOURNEY_EVENTS");
+    uint32_t kinds[16];
+    int n = v && *v ? tourney_event_kinds(v, kinds, 16) : 0;
+    if (!n) { no_u32(out, 0); return 0; }   /* (as before: an empty list, the parameter not read) */
+    uint64_t from = nex_date(2000, 1, 1, 0, 0, 0), to = nex_date(2099, 12, 31, 23, 59, 59);
+    no_u32(out, (uint32_t)n);
+    for (int i = 0; i < n; i++) {
+        uint32_t k = kinds[i];
+        size_t at = no_struct_begin(out, 0);
+        no_u32(out, k); no_u32(out, k); no_u16(out, k);
+        no_str(out, "OpenSmash"); no_str(out, "");
+        no_u64(out, from); no_u64(out, from); no_u64(out, to); no_u64(out, to);
+        no_u32(out, 0); no_u32(out, 0);   /* the two maps: empty */
+        no_u32(out, 1);                   /* one period */
+        size_t pat = no_struct_begin(out, 0);
+        no_u32(out, k); no_u32(out, k);
+        no_u64(out, from); no_u64(out, to);
+        no_u32(out, 0); no_u32(out, 0);
+        no_u32(out, k);
+        no_struct_end(out, pat);
+        no_struct_end(out, at);
+    }
+    char list[16 * 11 + 1];
+    size_t at = 0;
+    for (int i = 0; i < n && at < sizeof list - 12; i++) at += (size_t)snprintf(list + at, sizeof list - at, "%s%u", i ? "," : "", kinds[i]);
+    list[at] = 0;
+    nex_log(s, 1, "110/11 GetGameEvents: %d made-up event(s) sent, kinds %s (SSBU_TOURNEY_EVENTS=%s%s), %zu bytes", n, list, v,
+            n == 16 ? "; 16 at most" : "", out->n);
+    return 0;
+}
 static uint32_t ut_9(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
     (void)s; (void)c;
     NexIn p = ni_struct(in, NULL);
@@ -1144,11 +1201,15 @@ static uint32_t ds_post_meta_binary(NexServer *s, NexConn *c, NexIn *in, NexOut 
     no_u64(out, c->pid);
     return 0;
 }
-/* 115/95 (SSBU's own, no parameters) -> structure {bool}: false */
+/* 115/95 (SSBU's own, no parameters) -> structure {bool}: false (SSBU_DS95=1: true, a probe: a yes/no the game takes
+ * at the start, a candidate for Online > Tourney's "This service is not active") */
 static uint32_t ds_95(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
-    (void)s; (void)c; (void)in;
+    (void)c; (void)in;
+    const char *v = getenv("SSBU_DS95");
+    int yes = v && !strcmp(v, "1");
+    if (yes) nex_log(s, 1, "115/95: answered true (SSBU_DS95=1)");
     size_t at = no_struct_begin(out, 0);
-    no_u8(out, 0);
+    no_u8(out, yes ? 1 : 0);
     no_struct_end(out, at);
     return 0;
 }
@@ -1175,7 +1236,7 @@ static NexHandler core_handler(uint32_t protocol, uint32_t method) {
         case 7: return ut_integer_settings;
         case 9: return ut_9;
         case 10: return ut_10;
-        case 11: return u32_zero;
+        case 11: return ut_game_events;
         }
         return NULL;
     case 115:
