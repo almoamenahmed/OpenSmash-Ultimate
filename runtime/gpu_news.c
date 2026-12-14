@@ -337,6 +337,15 @@ static int scene_read(u64 a, void *out, size_t n) {
     SIZE_T got = 0;
     return a && ReadProcessMemory(GetCurrentProcess(), P(void, a), out, n, &got) && got == n;
 }
+/* The game's current sequence (the mode the menus started: 0x01000000 the menus, 0x02010000 Smash, also a Local Wireless
+ * room's, 0x02020000 Squad Strike, 0x07.. Online...; the SEQUENCE_* lua constants). A u32 in bss: SSBU Arena's 13.0.4
+ * 0x71053040f0 (its runtime/competitive.c CURRENT_SEQUENCE), one page on in 13.0.5 as all of 13.0.5's data and bss is (its
+ * runtime/hostrt.c g_builds). Only logged, to find the ids of the modes no source names yet (Tourney). 0 when it cannot be read. */
+#define SEQUENCE_NOW 0x71053050f0ull
+static u32 sequence_now(void) {
+    u32 v = 0;
+    return scene_read(SEQUENCE_NOW, &v, 4) ? v : 0;
+}
 /* The current scene's name ("" between scenes or when it cannot be read); its hash in *hash. */
 static void scene_now(char name[32], u32 *hash) {
     u64 q = 0, x = 0, p = 0;
@@ -487,14 +496,21 @@ static void main_menu_watch(void) {
     ULONGLONG files = 0;
     float last_v = NAN;
     int top_polls = 0, scene_was_on = 0, scene_on_prev = 0;
+    u32 last_seq = sequence_now();
+    fprintf(stderr, "[news] sequence %08x at %llu ms\n", last_seq, (unsigned long long)GetTickCount64());
     for (;;) {
         char name[32];
-        u32 hash;
+        u32 hash, seq = sequence_now();
         scene_now(name, &hash);
         if (strcmp(name, last)) {
-            fprintf(stderr, "[news] scene \"%s\" at %llu ms\n", name, (unsigned long long)GetTickCount64());
+            fprintf(stderr, "[news] scene \"%s\" (sequence %08x) at %llu ms\n", name, seq, (unsigned long long)GetTickCount64());
             fflush(stderr);
             snprintf(last, sizeof last, "%s", name);
+        }
+        if (seq != last_seq) {
+            fprintf(stderr, "[news] sequence %08x -> %08x (scene \"%s\") at %llu ms\n", last_seq, seq, name, (unsigned long long)GetTickCount64());
+            fflush(stderr);
+            last_seq = seq;
         }
         int scene_on = hash == MAIN_MENU_HASH && !strcmp(name, "MainMenuScene");
         float v = NAN;
