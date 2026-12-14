@@ -151,6 +151,12 @@ double net_link_heard_ms(void);
 /* (hle_net.c) Whether this player is in a local wireless network now, the player at ip one of its
  * nodes: only then do that player's direct packets reach the game. */
 int ldn_in_network(u32 ip);
+/* (hle_net.c) This game's part in a local wireless network now: 1 it made the room (the network's
+ * host), 2 it joined one, 0 neither. */
+int ldn_role(void);
+/* (hle_net.c, an experiment: SSBU_ROOM_TOURNEY=1) a Local Wireless room's maker starts the game's
+ * own Tourney instead of Smash. Installed once, as the game mounts its data. */
+void room_tourney_install(void);
 
 /* ---- rollback netplay's messages (SSBU_RB_NET=relay, runtime/hle_rb_relay.c) -----------------
  * The rollback link's messages travel as datagrams between the virtual port NET_RB_PORT of two

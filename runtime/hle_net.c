@@ -733,6 +733,64 @@ int ldn_in_network(u32 ip) {
     ReleaseSRWLockShared(&L.lock);
     return in;
 }
+int ldn_role(void) {
+    AcquireSRWLockShared(&L.lock);
+    int r = L.state == LS_AP_CREATED ? 1 : L.state == LS_CONNECTED ? 2 : 0;
+    ReleaseSRWLockShared(&L.lock);
+    return r;
+}
+
+/* ---- (experiment, SSBU_ROOM_TOURNEY=1) a Local Wireless room that plays the game's own Tourney ----
+ * SSBU Arena's online Squad Strike, done for Tourney: as a Local Wireless room's match starts, the room
+ * maker's game turns the current sequence from Smash (0x02010000, SEQUENCE_MELEE_NORMAL) into Tourney
+ * (0x02040000: read off a 13.0.5 game, gpu_news.c's log), and the joiners' games follow the room
+ * maker's sequence by themselves (as Arena saw with Squad Strike, its run cssp2). What each game then
+ * does with the bracket is what this is to find out: the [tourney] lines and gpu_news.c's
+ * [news] scene / sequence lines say it. Off unless asked for; a room's ordinary match is untouched.
+ * Where (13.0.5, the game's main):
+ *   - the Local sequence's state that starts the mode's sequence (LocalSequenceScene, also a Local
+ *     Wireless room's): 0x710232fae0, SSBU Arena's 13.0.4 0x710232f690 as its 13.0.5 table maps it
+ *     (Arena runtime/hostrt.c g_code_13_0_5, found by its fingerprint on a 13.0.5 dump);
+ *   - the current sequence: 0x71053050f0 (gpu_news.c's; Arena's 13.0.4 0x71053040f0, one page on in 13.0.5);
+ *   - this + 0x194 == 0: the state's first step, Arena's condition (layout taken as 13.0.4's). */
+#define LOCAL_LAUNCH     0x710232fae0ull
+#define CURRENT_SEQUENCE 0x71053050f0ull
+#define SEQ_SMASH   0x02010000u
+#define SEQ_TOURNEY 0x02040000u
+static u64 room_launch_original;
+static void room_launch(Cpu *c) {
+    static int said;   /* (a log cap only: a race costs a line) */
+    u32 seq = ld32(CURRENT_SEQUENCE), step = ld32(c->x[0] + 0x194);
+    int role = ldn_role();
+    if (step == 0) {
+        if (++said <= 64)
+            fprintf(stderr, "[tourney] a sequence starts: %08x (room role %d: %s)\n", seq, role,
+                    role == 1 ? "made here" : role == 2 ? "joined" : "no room");
+        if (role == 1 && seq == SEQ_SMASH) {
+            st32(CURRENT_SEQUENCE, SEQ_TOURNEY);
+            fprintf(stderr, "[tourney] this game made the room: the room's match starts the game's own Tourney (sequence %08x -> %08x)\n",
+                    SEQ_SMASH, SEQ_TOURNEY);
+        }
+        fflush(stderr);
+    }
+    rt_call(c, room_launch_original);
+}
+void room_tourney_install(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *on = getenv("SSBU_ROOM_TOURNEY");
+    if (!on || strcmp(on, "1")) return;
+    room_launch_original = rt_hook_function(LOCAL_LAUNCH, rt_native(room_launch, "room tourney: local launch"));
+    if (!room_launch_original) {
+        fprintf(stderr, "[tourney] SSBU_ROOM_TOURNEY=1: %#llx is not the start of a function here: the experiment is off\n",
+                (unsigned long long)LOCAL_LAUNCH);
+        return;
+    }
+    fprintf(stderr, "[tourney] SSBU_ROOM_TOURNEY=1: a Local Wireless room made here starts the game's own Tourney (hook at %#llx)\n",
+            (unsigned long long)LOCAL_LAUNCH);
+}
+
 HLE(_ZN2nn3ldn14GetNetworkInfoEPNS0_11NetworkInfoE) { LDN_TRACE;
     AcquireSRWLockShared(&L.lock);
     int ok = has_network();
