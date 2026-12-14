@@ -1264,6 +1264,37 @@ static uint32_t ds_95(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
  * SSBU_T201=<n>: each call is logged with its parameters whole and answered with n zero bytes (0: an empty answer);
  * SSBU_T201_<method>=<hex>: that method answered with these bytes instead. Unset: not implemented, as ever.
  * SSBU_T201=auto: each answered in the form the game reads (SSBU_T201_JOIN=<n>: what 9, joining, answers). */
+/* SSBU_T201_NOTIFY=<types> ("201000-201015", "201001,201005": at most 64) sent one every SSBU_T201_NOTIFY_GAP seconds
+ * (default 5) from 5 s after joining: notification {source: the player, type, param1: the event, param2: 1,
+ * text "", param3: 0}. A probe, for one player. */
+static struct { uint64_t pid, event; double next; uint32_t types[64]; int n, at, on; } t201_probe;
+static void t201_probe_start(NexServer *s, uint64_t pid, uint64_t event) {
+    const char *v = getenv("SSBU_T201_NOTIFY");
+    memset(&t201_probe, 0, sizeof t201_probe);
+    while (v && *v && t201_probe.n < 64) {
+        char *e;
+        unsigned long a = strtoul(v, &e, 10), b = a;
+        if (e == v) break;
+        if (*e == '-') { const char *f = e + 1; b = strtoul(f, &e, 10); if (e == f) b = a; }
+        for (unsigned long t = a; t <= b && t201_probe.n < 64; t++) t201_probe.types[t201_probe.n++] = (uint32_t)t;
+        v = *e == ',' ? e + 1 : e;
+        if (*e != ',') break;
+    }
+    if (!t201_probe.n) return;
+    t201_probe.pid = pid; t201_probe.event = event; t201_probe.on = 1; t201_probe.next = s->now + 5;
+    nex_log(s, 1, "201 probe: %d notification type(s) from %u to send pid %llu, event %llu", t201_probe.n, t201_probe.types[0],
+            (unsigned long long)pid, (unsigned long long)event);
+}
+static void t201_probe_tick(NexServer *s) {
+    if (!t201_probe.on || s->now < t201_probe.next) return;
+    if (t201_probe.at >= t201_probe.n) { t201_probe.on = 0; nex_log(s, 1, "201 probe: all sent"); return; }
+    const char *g = getenv("SSBU_T201_NOTIFY_GAP");
+    double gap = g && *g ? atof(g) : 5;
+    uint32_t type = t201_probe.types[t201_probe.at++];
+    nex_notify(s, &t201_probe.pid, 1, type, t201_probe.pid, t201_probe.event, 1, "", 0);
+    nex_log(s, 1, "201 probe: notification %u sent (%d of %d; next in %.0f s)", type, t201_probe.at, t201_probe.n, gap > 0 ? gap : 5);
+    t201_probe.next = s->now + (gap > 0 ? gap : 5);
+}
 static int hex_nibble(char ch) {
     return ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
 }
@@ -1295,6 +1326,11 @@ static uint32_t t201_answer(NexServer *s, NexConn *c, NexIn *in, NexOut *out, un
          * Map<u32, TournamentPlayerInfo>}, here with nothing in either map; the others are read as nothing at all. */
         const char *how = "nothing";
         if (method == 9) {
+            /* (SSBU_T201_NOTIFY: once joined, the server sends this player notifications of the given types one by one,
+             * to find which the tournament waits for; the event's id read from the request) */
+            uint64_t event = 0;
+            if (n >= 13) for (int i = 7; i >= 0; i--) event = event << 8 | in->d[in->end - n + 5 + i];
+            t201_probe_start(s, c->pid, event);
             const char *v = getenv("SSBU_T201_JOIN");   /* (what joining answers: an id or a result, not known yet) */
             no_u32(out, v && *v ? (uint32_t)strtoul(v, NULL, 0) : 0);
             how = "u32 (SSBU_T201_JOIN, else 0)";
@@ -1599,5 +1635,6 @@ void nex_server_tick(NexServer *s, double now) {
             else i++;
         }
     nex_ranked_tick(s, now);
+    t201_probe_tick(s);
     end_call(s);
 }

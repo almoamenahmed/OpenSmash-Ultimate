@@ -10,6 +10,7 @@ strings it loads and the vtable slots it reaches through noted where they are pl
 Usage: rmc_find.py <nso> [--protocol 201] [--rtti Tournament] [--depth 1] [--max 300] [--vtable HEX] [--func HEX]
                     [--table HEX[:COUNT] [--table-depth 2]] [--rtti-dump] [--out rmc.txt]
        (with --vtable, --func or --table only those are dumped, unless --rtti-dump)
+       (--const 201000-201999: the functions that build those numbers, e.g. notification types they compare)
        (--refs 52b65f0:0x78: the code that reaches that range - e.g. fills a table - and what it registers)
        (e.g. python tools\\dev\\rmc_find.py dump\\exefs\\main --out rmc_201.txt)
 """
@@ -159,6 +160,36 @@ def refs_to(mod, rels, lo, hi):
     return hits
 
 
+def const_hits(mod, lo, hi):
+    """Places that build a 32-bit constant in [lo, hi]: movz + movk (lsl 16) on one register within a few
+    instructions; or add/sub #(hi part), lsl #12, as a switch on such numbers begins. [(address, value or text)]"""
+    import struct
+    text = bytes(mod.image[mod.text.mem:mod.text.end])
+    n = len(text) // 4
+    words = struct.unpack_from(f"<{n}I", text)
+    out = []
+    for i, w in enumerate(words):
+        op = w & 0x7FE00000
+        if op == 0x52800000:   # movz w/x, #imm16 (hw 0)
+            rd, low = w & 31, (w >> 5) & 0xFFFF
+            for j in range(i + 1, min(i + 5, n)):
+                v = words[j]
+                if v & 0x7FE00000 == 0x72A00000 and v & 31 == rd:   # movk, lsl #16
+                    val = ((v >> 5) & 0xFFFF) << 16 | low
+                    if lo <= val <= hi:
+                        out.append((mod.text.mem + 4 * i, val))
+                    break
+        elif op == 0x52A00000:   # movz, lsl #16 alone (a value with no low half)
+            val = ((w >> 5) & 0xFFFF) << 16
+            if lo <= val <= hi:
+                out.append((mod.text.mem + 4 * i, val))
+        elif w & 0x7F400000 in (0x11400000, 0x51400000):   # add/sub w/x, #imm12, lsl #12
+            part = ((w >> 10) & 0xFFF) << 12
+            if part and lo & ~0xFFF <= part <= hi and (hi - lo) < 0x100000:
+                out.append((mod.text.mem + 4 * i, f"{'sub' if w & 0x40000000 else 'add'} #{part:#x}"))
+    return out
+
+
 def disassemble(mod, start, size, rels, names, to_ret=False):
     """Lines of disassembly, and the bl targets. Addresses built with adrp + add/ldr are worked out (strings
     shown; a pointer the module's relocations fill, as vtables' slots, shown with what it holds)."""
@@ -245,6 +276,8 @@ def main():
     ap.add_argument("--table", action="append", help="dump the functions a table of pointers holds: HEX[:COUNT] (repeatable)")
     ap.add_argument("--table-depth", type=int, default=2, help="calls followed from each table entry (default 2)")
     ap.add_argument("--refs", action="append", help="dump the code that reaches a range: HEX[:LENGTH] (repeatable), and the functions it takes the addresses of")
+    ap.add_argument("--const", action="append", help="list (and dump) the functions that build a number in LO-HI (repeatable)")
+    ap.add_argument("--const-dump", type=int, default=40, help="dump --const's functions when at most this many (default 40)")
     ap.add_argument("--rtti-dump", action="store_true", help="dump the RTTI classes' vtable functions too (default: list them)")
     ap.add_argument("--out")
     a = ap.parse_args()
@@ -285,7 +318,7 @@ def main():
             for i, t in enumerate(slots):
                 out.append(f"      [{i:2}] +{i * 8:#05x} {t:#x}{' ' + names[t] if t in names else ''}")
                 names.setdefault(t, f"{name}::slot{i}")
-                if a.rtti_dump or not (a.table or a.func or a.vtable or a.refs):
+                if a.rtti_dump or not (a.table or a.func or a.vtable or a.refs or a.const):
                     want(t, f"{name} vtable {vt:#x} slot {i}", 0)
     out.append("")
 
@@ -321,7 +354,7 @@ def main():
             for i, t in enumerate(slots):
                 out.append(f"      [{i:2}] +{i * 8:#05x} {t:#x}{' ' + names[t] if t in names else ''}")
                 names.setdefault(t, f"vtable {vt:#x} slot{i}")
-                if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs):
+                if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs or a.const):
                     want(t, f"vtable {vt:#x}{tname} slot {i} (built by {start:#x})", 0)
             if len(holders) > 40:
                 out.append("      (not dumped: too many functions load the number; rerun with --vtable to dump one)")
@@ -330,13 +363,30 @@ def main():
         for i, t in enumerate(vtable_slots(mod, rels, vt, mod.text)):
             want(t, f"vtable {vt:#x} slot {i} (--vtable)", 0)
     # (the holders themselves are dumped only when few, as a common number may be in many)
-    if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs):
+    if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs or a.const):
         for start, hs in holders.items():
             want(start if start is not None else hs[0], f"loads #{a.protocol}", 0)
     else:
         out.append(f"  ({len(holders)} functions load #{a.protocol}: too many to dump them all)")
     for f in a.func or []:
         want(int(f, 16), "--func", 0)
+    for spec in a.const or []:   # (where the code builds numbers in a range: e.g. notification types)
+        lo, _, hi = spec.partition("-")
+        lo = int(lo, 0)
+        hi = int(hi, 0) if hi else lo
+        hits = const_hits(mod, lo, hi)
+        holders = {}
+        for h, val in hits:
+            holders.setdefault(fn.holding(h), []).append((h, val))
+        out.append(f"== constants {lo}-{hi}: {len(hits)} place(s) in {len(holders)} function(s)")
+        for start, hs in sorted(holders.items(), key=lambda kv: (kv[0] is None, kv[0] or 0)):
+            what = ", ".join(f"{h:#x}: {val if isinstance(val, str) else val}" for h, val in hs)
+            out.append(f"  function {start:#x}: {what}" if start is not None else f"  (no function known): {what}")
+        if len(holders) <= a.const_dump:
+            for start, hs in holders.items():
+                want(start if start is not None else hs[0][0], f"builds a constant in {lo}-{hi}", a.depth)
+        else:
+            out.append(f"  (more than {a.const_dump} functions: listed, not dumped; --const-dump raises it)")
     for spec in a.table or []:   # (a table of function pointers: each entry, followed --table-depth calls deep)
         base, _, count = spec.partition(":")
         base, count = int(base, 16), int(count or "16", 0)
