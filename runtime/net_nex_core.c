@@ -1262,7 +1262,8 @@ static uint32_t ds_95(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
 
 /* ---- the Tournament protocol (201, SSBU's own; its methods' forms aren't known yet): a probe ----
  * SSBU_T201=<n>: each call is logged with its parameters whole and answered with n zero bytes (0: an empty answer);
- * SSBU_T201_<method>=<hex>: that method answered with these bytes instead. Unset: not implemented, as ever. */
+ * SSBU_T201_<method>=<hex>: that method answered with these bytes instead. Unset: not implemented, as ever.
+ * SSBU_T201=auto: each answered in the form the game reads (SSBU_T201_JOIN=<n>: what 9, joining, answers). */
 static int hex_nibble(char ch) {
     return ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
 }
@@ -1286,6 +1287,28 @@ static uint32_t t201_answer(NexServer *s, NexConn *c, NexIn *in, NexOut *out, un
             h += 2;
         }
         nex_log(s, 1, "201/%u from pid %llu (%zu B): %s -> %zu byte(s) from %s", method, (unsigned long long)c->pid, n, n ? hex : "(nothing)", k, name);
+        return 0;
+    }
+    if (!strcmp(getenv("SSBU_T201"), "auto")) {
+        /* The forms the game's TournamentProtocolClient reads (tools/dev/rmc_find.py on 13.0.5): methods 9, 10, 11, 13 and
+         * 14 answer a u32; 12 a structure {u32, u32, u8, u8, u32, Map<u32, TournamentMatchInfo>,
+         * Map<u32, TournamentPlayerInfo>}, here with nothing in either map; the others are read as nothing at all. */
+        const char *how = "nothing";
+        if (method == 9) {
+            const char *v = getenv("SSBU_T201_JOIN");   /* (what joining answers: an id or a result, not known yet) */
+            no_u32(out, v && *v ? (uint32_t)strtoul(v, NULL, 0) : 0);
+            how = "u32 (SSBU_T201_JOIN, else 0)";
+        } else if (method == 10 || method == 11 || method == 13 || method == 14) {
+            no_u32(out, 0);
+            how = "u32 0";
+        } else if (method == 12) {
+            size_t at = no_struct_begin(out, 0);
+            no_u32(out, 0); no_u32(out, 0); no_u8(out, 0); no_u8(out, 0); no_u32(out, 0);
+            no_u32(out, 0); no_u32(out, 0);   /* (both maps empty) */
+            no_struct_end(out, at);
+            how = "an empty status";
+        }
+        nex_log(s, 1, "201/%u from pid %llu (%zu B): %s -> %s (SSBU_T201=auto)", method, (unsigned long long)c->pid, n, n ? hex : "(nothing)", how);
         return 0;
     }
     long zeros = strtol(getenv("SSBU_T201"), NULL, 10);
