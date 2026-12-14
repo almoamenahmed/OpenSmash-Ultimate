@@ -160,6 +160,22 @@ def refs_to(mod, rels, lo, hi):
     return hits
 
 
+def branch_sources(mod):
+    """{target: [addresses of the bl / b that reach it]} for every direct call and jump in text."""
+    import struct
+    text = bytes(mod.image[mod.text.mem:mod.text.end])
+    out = {}
+    for m in re.finditer(rb"[\x14-\x17\x94-\x97]", text[3::4]):
+        off = m.start() * 4
+        w = struct.unpack_from("<I", text, off)[0]
+        imm = w & 0x3FFFFFF
+        if imm & 0x2000000:
+            imm -= 0x4000000
+        src = mod.text.mem + off
+        out.setdefault(src + imm * 4, []).append(src)
+    return out
+
+
 def const_hits(mod, lo, hi):
     """Places that build a 32-bit constant in [lo, hi]: movz + movk (lsl 16) on one register within a few
     instructions; or add/sub #(hi part), lsl #12, as a switch on such numbers begins. [(address, value or text)]"""
@@ -276,6 +292,8 @@ def main():
     ap.add_argument("--table", action="append", help="dump the functions a table of pointers holds: HEX[:COUNT] (repeatable)")
     ap.add_argument("--table-depth", type=int, default=2, help="calls followed from each table entry (default 2)")
     ap.add_argument("--refs", action="append", help="dump the code that reaches a range: HEX[:LENGTH] (repeatable), and the functions it takes the addresses of")
+    ap.add_argument("--callers", action="append", help="list and dump the functions that call this one (hex; repeatable)")
+    ap.add_argument("--callers-depth", type=int, default=3, help="levels of callers followed up (default 3)")
     ap.add_argument("--const", action="append", help="list (and dump) the functions that build a number in LO-HI (repeatable)")
     ap.add_argument("--const-dump", type=int, default=40, help="dump --const's functions when at most this many (default 40)")
     ap.add_argument("--rtti-dump", action="store_true", help="dump the RTTI classes' vtable functions too (default: list them)")
@@ -318,7 +336,7 @@ def main():
             for i, t in enumerate(slots):
                 out.append(f"      [{i:2}] +{i * 8:#05x} {t:#x}{' ' + names[t] if t in names else ''}")
                 names.setdefault(t, f"{name}::slot{i}")
-                if a.rtti_dump or not (a.table or a.func or a.vtable or a.refs or a.const):
+                if a.rtti_dump or not (a.table or a.func or a.vtable or a.refs or a.const or a.callers):
                     want(t, f"{name} vtable {vt:#x} slot {i}", 0)
     out.append("")
 
@@ -354,7 +372,7 @@ def main():
             for i, t in enumerate(slots):
                 out.append(f"      [{i:2}] +{i * 8:#05x} {t:#x}{' ' + names[t] if t in names else ''}")
                 names.setdefault(t, f"vtable {vt:#x} slot{i}")
-                if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs or a.const):
+                if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs or a.const or a.callers):
                     want(t, f"vtable {vt:#x}{tname} slot {i} (built by {start:#x})", 0)
             if len(holders) > 40:
                 out.append("      (not dumped: too many functions load the number; rerun with --vtable to dump one)")
@@ -363,13 +381,45 @@ def main():
         for i, t in enumerate(vtable_slots(mod, rels, vt, mod.text)):
             want(t, f"vtable {vt:#x} slot {i} (--vtable)", 0)
     # (the holders themselves are dumped only when few, as a common number may be in many)
-    if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs or a.const):
+    if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs or a.const or a.callers):
         for start, hs in holders.items():
             want(start if start is not None else hs[0], f"loads #{a.protocol}", 0)
     else:
         out.append(f"  ({len(holders)} functions load #{a.protocol}: too many to dump them all)")
     for f in a.func or []:
         want(int(f, 16), "--func", 0)
+    if a.callers:   # (who calls these, and who calls those, --callers-depth levels up)
+        sources = branch_sources(mod)
+        # (and functions whose addresses data holds - vtables, callbacks - noted as such)
+        held = {}
+        for off, t in rels.items():
+            if mod.text.mem <= t < mod.text.end:
+                held.setdefault(t, []).append(off)
+        level = [int(f, 16) for f in a.callers]
+        seen = set(level)
+        for depth in range(a.callers_depth):
+            out.append(f"== callers, level {depth + 1}")
+            nxt = []
+            for t in level:
+                start = fn.holding(t)
+                start = t if start is None else start
+                srcs = sources.get(start, [])
+                ptrs = held.get(start, [])
+                out.append(f"  {start:#x}{' ' + names[start] if start in names else ''}: {len(srcs)} direct call(s)"
+                           + (f"; its address is held at {', '.join(f'{p:#x}' for p in ptrs[:8])}" if ptrs else ""))
+                for src in srcs[:40]:
+                    holder = fn.holding(src)
+                    out.append(f"    from {src:#x} in {holder:#x}" if holder is not None else f"    from {src:#x}")
+                    if holder is not None and holder not in seen:
+                        seen.add(holder)
+                        nxt.append(holder)
+                        want(holder, f"calls {start:#x} (callers level {depth + 1})", a.depth)
+                if len(srcs) > 40:
+                    out.append(f"    ({len(srcs) - 40} more not listed)")
+            level = nxt
+            if not level:
+                break
+        out.append("")
     for spec in a.const or []:   # (where the code builds numbers in a range: e.g. notification types)
         lo, _, hi = spec.partition("-")
         lo = int(lo, 0)
