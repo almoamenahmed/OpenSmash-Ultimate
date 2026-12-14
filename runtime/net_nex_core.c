@@ -1260,6 +1260,52 @@ static uint32_t ds_95(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
     return 0;
 }
 
+/* ---- the Tournament protocol (201, SSBU's own; its methods' forms aren't known yet): a probe ----
+ * SSBU_T201=<n>: each call is logged with its parameters whole and answered with n zero bytes (0: an empty answer);
+ * SSBU_T201_<method>=<hex>: that method answered with these bytes instead. Unset: not implemented, as ever. */
+static int hex_nibble(char ch) {
+    return ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
+}
+static uint32_t t201_answer(NexServer *s, NexConn *c, NexIn *in, NexOut *out, unsigned method) {
+    char name[24], hex[2 * 256 + 3];
+    size_t n = in->end > in->p ? in->end - in->p : 0, shown = n < 256 ? n : 256;
+    for (size_t i = 0; i < shown; i++) snprintf(hex + 2 * i, 3, "%02x", in->d[in->p + i]);
+    hex[2 * shown] = 0;
+    if (n > shown) strcat(hex, "..");
+    in->p = in->end;
+    snprintf(name, sizeof name, "SSBU_T201_%u", method);
+    const char *body = getenv(name);
+    if (body && *body) {
+        size_t k = 0;
+        for (const char *h = body; *h;) {   /* (two hex digits a byte; spaces and colons between bytes skipped) */
+            if (*h == ' ' || *h == ':') { h++; continue; }
+            int hi = hex_nibble(h[0]), lo = hi < 0 ? -1 : hex_nibble(h[1]);
+            if (hi < 0 || lo < 0) { nex_log(s, 1, "%s: not hex at character %zu: the bytes before it sent", name, (size_t)(h - body)); break; }
+            no_u8(out, (uint32_t)(hi << 4 | lo));
+            k++;
+            h += 2;
+        }
+        nex_log(s, 1, "201/%u from pid %llu (%zu B): %s -> %zu byte(s) from %s", method, (unsigned long long)c->pid, n, n ? hex : "(nothing)", k, name);
+        return 0;
+    }
+    long zeros = strtol(getenv("SSBU_T201"), NULL, 10);
+    if (zeros < 0 || zeros > 4096) zeros = 0;
+    for (long i = 0; i < zeros; i++) no_u8(out, 0);
+    nex_log(s, 1, "201/%u from pid %llu (%zu B): %s -> %ld zero byte(s) (SSBU_T201)", method, (unsigned long long)c->pid, n, n ? hex : "(nothing)", zeros);
+    return 0;
+}
+#define T201(m) static uint32_t t201_##m(NexServer *s, NexConn *c, NexIn *in, NexOut *out) { return t201_answer(s, c, in, out, m); }
+T201(1) T201(2) T201(3) T201(4) T201(5) T201(6) T201(7) T201(8) T201(9) T201(10)
+T201(11) T201(12) T201(13) T201(14) T201(15) T201(16) T201(17) T201(18) T201(19) T201(20)
+#undef T201
+static NexHandler t201_handler(uint32_t method) {
+    static const NexHandler fns[] = {NULL, t201_1, t201_2, t201_3, t201_4, t201_5, t201_6, t201_7, t201_8, t201_9, t201_10,
+                                     t201_11, t201_12, t201_13, t201_14, t201_15, t201_16, t201_17, t201_18, t201_19, t201_20};
+    const char *on = getenv("SSBU_T201");
+    if (!on || !*on || method >= sizeof fns / sizeof *fns) return NULL;
+    return fns[method];
+}
+
 static NexHandler core_handler(uint32_t protocol, uint32_t method) {
     static const uint8_t ds_no_reply[] = {3, 6, 11, 18, 22, 26, 31, 32, 37, 38, 41, 51, 56, 57, 58, 74, 76, 78, 79, 83, 86, 89, 91, 92, 94, 96, 97};
     switch (protocol) {
@@ -1296,6 +1342,8 @@ static NexHandler core_handler(uint32_t protocol, uint32_t method) {
         return NULL;
     case 124:
         return method == 1 ? read_all_reply : NULL;
+    case 201:
+        return t201_handler(method);
     }
     return NULL;
 }

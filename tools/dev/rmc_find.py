@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Find a NEX protocol's client code in a module and dump it for reading: which reply each method expects.
+
+The game's NEX client classes (ProtocolClient subclasses) are found two ways:
+  rtti   classes whose RTTI name matches --rtti (e.g. "Tournament"): their vtables and every slot's function
+  id     functions that load the protocol's number into a register (movz wN/xN, #<protocol>)
+Then each found function is disassembled (with --depth: what it calls too, breadth first), with the
+strings it loads and the vtable slots it reaches through noted where they are plain to see.
+
+Usage: rmc_find.py <nso> [--protocol 201] [--rtti Tournament] [--depth 1] [--max 300] [--vtable HEX] [--func HEX]
+                    [--out rmc.txt]
+       (e.g. python tools\\dev\\rmc_find.py dump\\exefs\\main --out rmc_201.txt)
+"""
+import argparse
+import bisect
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))   # tools/, which this builds on
+
+RELATIVE = 1027
+MAX_FUNC = 0x4000          # (bytes of one function shown at most)
+
+
+class Funcs:
+    """Function extents from .eh_frame_hdr, for 'which function holds this address'."""
+
+    def __init__(self, mod):
+        from funcs import eh_frame_functions
+        spans = sorted(set(eh_frame_functions(mod)))
+        self.starts = [a for a, _ in spans]
+        self.sizes = {a: s for a, s in spans}
+
+    def holding(self, addr):
+        i = bisect.bisect_right(self.starts, addr) - 1
+        if i >= 0 and addr < self.starts[i] + self.sizes[self.starts[i]]:
+            return self.starts[i]
+        return None
+
+    def size(self, start):
+        return self.sizes.get(start)
+
+
+def rel_map(mod):
+    """{where: target} for the module's RELATIVE relocations (the pointers its data holds once loaded)."""
+    return {off: add for off, typ, _sym, add in mod.relocs if typ == RELATIVE}
+
+
+def rtti_names(mod, rels, pattern):
+    """(address, text) of the strings in rodata that relocated pointers point at and that match a pattern
+    (typeinfo names are reached that way; read from each pointer's target, so where a string sits doesn't matter)."""
+    rx = re.compile(pattern)
+    out = []
+    for t in sorted(set(rels.values())):
+        if not (mod.rodata.mem <= t < mod.rodata.end):
+            continue
+        end = mod.image.find(b"\0", t, min(t + 512, mod.rodata.end))
+        if end <= t:
+            continue
+        b = bytes(mod.image[t:end])
+        if all(32 <= c < 127 for c in b) and rx.search(b.decode()):
+            out.append((t, b.decode()))
+    return out
+
+
+def classes(mod, rels, pattern):
+    """[(name, typeinfo, [vtables])] for RTTI names matching a pattern.
+
+    Itanium C++ ABI: a typeinfo is {vtable of its type_info class, name}; a vtable is
+    {offset to top, typeinfo, slot 0, slot 1, ...}, its address point at slot 0."""
+    by_target = {}
+    for off, add in rels.items():
+        by_target.setdefault(add, []).append(off)
+    out = []
+    for addr, name in rtti_names(mod, rels, pattern):
+        if not re.match(r"^(N|St|[0-9])", name):   # (a mangled type name, not other text)
+            continue
+        for slot in by_target.get(addr, []):
+            ti = slot - 8
+            # (the places that point at the typeinfo: vtables' typeinfo slots, whose word before - the offset to
+            # top - is 0 or a small negative number and whose word after is a pointer into code; and other
+            # typeinfos, which name it as a base or a pointee)
+            vts = sorted(v + 8 for v in by_target.get(ti, [])
+                         if v - 8 not in rels and (mod.u64(v - 8) == 0 or mod.u64(v - 8) >= 1 << 63 and mod.u64(v - 8) > -(1 << 20) % (1 << 64))
+                         and mod.text.mem <= rels.get(v + 8, -1) < mod.text.end)
+            out.append((name, ti, vts))
+    return out
+
+
+def vtable_slots(mod, rels, vt, text, limit=64):
+    """The functions a vtable's slots point at, up to the first slot that isn't a pointer into code."""
+    out = []
+    for i in range(limit):
+        t = rels.get(vt + i * 8)
+        if t is None or not (text.mem <= t < text.end):
+            break
+        out.append(t)
+    return out
+
+
+def movz_hits(mod, value):
+    """Addresses of movz wN/xN, #value (shift 0) in text."""
+    import struct
+    want_w = 0x52800000 | (value << 5)
+    want_x = 0xD2800000 | (value << 5)
+    text = bytes(mod.image[mod.text.mem:mod.text.end])
+    hits = []
+    for i, (w,) in enumerate(struct.iter_unpack("<I", text[:len(text) // 4 * 4])):
+        if w & 0xFFFFFFE0 in (want_w, want_x):
+            hits.append(mod.text.mem + i * 4)
+    return hits
+
+
+STORES = {"str", "strb", "strh", "stp", "stur", "sturb", "sturh", "cmp", "cmn", "tst", "ccmp", "ccmn", "fcmp",
+          "b", "bl", "br", "blr", "ret", "cbz", "cbnz", "tbz", "tbnz", "nop", "prfm"}
+
+
+def disassemble(mod, start, size, rels, names, to_ret=False):
+    """Lines of disassembly, and the bl targets. Addresses built with adrp + add/ldr are worked out (strings
+    shown; a pointer the module's relocations fill, as vtables' slots, shown with what it holds)."""
+    import capstone
+    cs = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+    cs.skipdata = True
+    known = {}     # register -> the address it holds, while that is plain (forgotten where branches join)
+    lines, calls, built = [], [], []
+    insns = list(cs.disasm_lite(bytes(mod.image[start:start + size]), start))
+    if to_ret:   # (no known extent: up to the first ret, indirect jump or trap)
+        for i, (_a, _s, mn, _o) in enumerate(insns):
+            if mn in ("ret", "br", "udf"):
+                insns = insns[:i + 1]
+                break
+    joins = set()
+    for _a, _s, mn, ops in insns:
+        if mn in ("b", "cbz", "cbnz", "tbz", "tbnz") or mn.startswith("b."):
+            t = re.search(r"#(0x[0-9a-f]+)$", ops)
+            if t:
+                joins.add(int(t.group(1), 16))
+    for addr, _sz, mn, ops in insns:
+        if addr in joins:
+            known.clear()
+        note = ""
+        regs = [r.strip() for r in ops.split(",")]
+        dests = [r for r in regs[:2 if mn in ("ldp", "ldpsw", "ldnp", "ldxp", "ldaxp") else 1] if re.fullmatch(r"[xw]\d+", r)]
+        dst = dests[0] if dests else None
+        value = None
+        if mn == "adrp" and len(regs) >= 2 and regs[1].startswith("#"):
+            value = int(regs[1][1:], 0)
+        elif mn == "add" and len(regs) >= 3 and regs[1] in known and regs[2].startswith("#"):
+            value = known[regs[1]] + (int(regs[2][1:], 0) << (12 if len(regs) > 3 and regs[3] == "lsl #12" else 0))
+            note = f"  ; = {value:#x}{' ' + names[value] if value in names else ''}"
+            built.append(value)
+            if mod.rodata.mem <= value < mod.rodata.end:
+                end = mod.image.find(b"\0", value, value + 200)
+                s = bytes(mod.image[value:end]) if end > 0 else b""
+                if len(s) >= 2 and all(32 <= c < 127 for c in s):
+                    note += f' "{s.decode()}"'
+        elif mn in ("ldr", "ldur", "str", "stur", "ldrb", "ldrh", "ldrsw", "strb", "strh") and len(regs) >= 2:
+            m = re.match(r"\[(x\d+|sp)(?:, #(-?0x[0-9a-f]+|-?\d+))?\]$", ", ".join(regs[1:]))
+            if m and m.group(1) in known:
+                t = known[m.group(1)] + (int(m.group(2), 0) if m.group(2) else 0)
+                note = f"  ; [{t:#x}]"
+                if t in rels:
+                    note += f" holds {rels[t]:#x}{' ' + names[rels[t]] if rels[t] in names else ''}"
+                    if mn == "ldr" and dst and dst.startswith("x"):
+                        value = rels[t]
+        elif mn == "bl" and regs[0].startswith("#"):
+            t = int(regs[0][1:], 16)
+            calls.append(t)
+            if t in names:
+                note = f"  ; {names[t]}"
+        if mn == "bl" or mn == "blr":
+            for r in list(known):
+                if int(r[1:]) <= 18:
+                    known.pop(r)   # (what a call may change)
+        elif dests and mn not in STORES:
+            for i, d in enumerate(dests):
+                key = "x" + d[1:]
+                if value is None or i:
+                    known.pop(key, None)
+                else:
+                    known[key] = value
+        wb = re.search(r"\[(x\d+)[^\]]*\](!|, #)", ops)   # (pre- or post-indexed: the base register changes)
+        if wb:
+            known.pop(wb.group(1), None)
+        lines.append(f"  {addr:08x}  {mn:<8}{ops}{note}")
+    return lines, calls, built
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("nso")
+    ap.add_argument("--protocol", type=int, default=201)
+    ap.add_argument("--rtti", default="Tournament")
+    ap.add_argument("--depth", type=int, default=1)
+    ap.add_argument("--max", type=int, default=300, help="functions dumped at most")
+    ap.add_argument("--vtable", action="append", help="also dump this vtable's slots (hex; repeatable)")
+    ap.add_argument("--func", action="append", help="also dump this function (hex; repeatable)")
+    ap.add_argument("--out")
+    a = ap.parse_args()
+    try:
+        import capstone  # noqa: F401
+    except ImportError:
+        sys.exit("capstone is needed: python -m pip install capstone")
+    from nso import Module
+    mod = Module(a.nso)
+    rels = rel_map(mod)
+    fn = Funcs(mod)
+    names = {v: n for n, v, _s, info, _x in mod.exports if info & 0xF == 2}
+    from funcs import import_stubs
+    slot_sym = {off: mod.symbols[sym][0] for off, typ, sym, _a in mod.relocs if typ == 1026 and sym < len(mod.symbols)}
+    for stub, slot in import_stubs(mod).items():
+        if slot in slot_sym:
+            names.setdefault(stub, f"(import) {slot_sym[slot]}")
+    out = [f"{a.nso}: build id {mod.build_id}; protocol {a.protocol}, RTTI /{a.rtti}/, depth {a.depth}", ""]
+
+    queue, why = [], {}
+
+    def want(addr, reason, depth):
+        start = fn.holding(addr)
+        if start is None:
+            start = addr
+        if start not in why:
+            why[start] = (reason, depth)
+            queue.append(start)
+
+    found = classes(mod, rels, a.rtti)
+    out.append(f"== RTTI names matching /{a.rtti}/: {len(found)}")
+    for name, ti, vts in found:
+        out.append(f"  {name}: typeinfo {ti:#x}, vtable(s) {', '.join(f'{v:#x}' for v in vts) or 'none found'}")
+        for vt in vts:
+            names.setdefault(vt, f"vtable of {name}")
+            slots = vtable_slots(mod, rels, vt, mod.text)
+            out.append(f"    vtable {vt:#x}: {len(slots)} slots")
+            for i, t in enumerate(slots):
+                out.append(f"      [{i:2}] +{i * 8:#05x} {t:#x}{' ' + names[t] if t in names else ''}")
+                names.setdefault(t, f"{name}::slot{i}")
+                want(t, f"{name} vtable {vt:#x} slot {i}", 0)
+    out.append("")
+
+    hits = movz_hits(mod, a.protocol)
+    out.append(f"== movz #{a.protocol} ({a.protocol:#x}): {len(hits)} place(s)")
+    holders = {}
+    for h in hits:
+        holders.setdefault(fn.holding(h), []).append(h)
+    for start, hs in sorted(holders.items(), key=lambda kv: (kv[0] is None, kv[0] or 0)):
+        sz = fn.size(start) if start is not None else None
+        out.append(f"  function {start:#x} (size {sz:#x}): at {', '.join(f'{h:#x}' for h in hs)}" if start is not None
+                   else f"  (no function known): at {', '.join(f'{h:#x}' for h in hs)}")
+    # A protocol client's constructor stores both its number and its vtable: the holders that also build the
+    # address of a vtable (a run of pointers into code, the word before it a typeinfo or nothing) are its classes
+    out.append("")
+    out.append(f"== vtables built by the functions that load #{a.protocol}")
+    seen_vt = set(names)
+    for start, hs in sorted((kv for kv in holders.items() if kv[0] is not None), key=lambda kv: kv[0]):
+        size = min(fn.size(start) or MAX_FUNC, MAX_FUNC)
+        _l, _c, built = disassemble(mod, start, size, rels, names)
+        vts = [v for v in dict.fromkeys(built) if mod.data.mem <= v < mod.data.end and len(vtable_slots(mod, rels, v, mod.text, 3)) == 3]
+        for vt in vts:
+            slots = vtable_slots(mod, rels, vt, mod.text)
+            ti = rels.get(vt - 8)
+            tname = ""
+            if ti is not None and ti + 8 in rels and mod.rodata.mem <= rels[ti + 8] < mod.rodata.end:
+                tname = " " + mod.cstr(rels[ti + 8])
+            out.append(f"  function {start:#x} builds vtable {vt:#x}{tname}: {len(slots)} slots")
+            if vt in seen_vt:
+                continue
+            seen_vt.add(vt)
+            names.setdefault(vt, f"vtable {vt:#x}{tname}")
+            for i, t in enumerate(slots):
+                out.append(f"      [{i:2}] +{i * 8:#05x} {t:#x}{' ' + names[t] if t in names else ''}")
+                names.setdefault(t, f"vtable {vt:#x} slot{i}")
+                if len(holders) <= 40:
+                    want(t, f"vtable {vt:#x}{tname} slot {i} (built by {start:#x})", 0)
+            if len(holders) > 40:
+                out.append("      (not dumped: too many functions load the number; rerun with --vtable to dump one)")
+    for v in a.vtable or []:
+        vt = int(v, 16)
+        for i, t in enumerate(vtable_slots(mod, rels, vt, mod.text)):
+            want(t, f"vtable {vt:#x} slot {i} (--vtable)", 0)
+    # (the holders themselves are dumped only when few, as a common number may be in many)
+    if len(holders) <= 40:
+        for start, hs in holders.items():
+            want(start if start is not None else hs[0], f"loads #{a.protocol}", 0)
+    else:
+        out.append(f"  ({len(holders)} functions load #{a.protocol}: too many to dump them all)")
+    for f in a.func or []:
+        want(int(f, 16), "--func", 0)
+    out.append("")
+
+    dumped = 0
+    while queue and dumped < a.max:
+        start = queue.pop(0)
+        reason, depth = why[start]
+        size = fn.size(start)
+        cut = ""
+        if size is None or size > MAX_FUNC:
+            cut = f" (shown: the first {MAX_FUNC:#x} bytes)" if size else " (extent unknown: to the first ret, br or udf)"
+            size = MAX_FUNC
+        out.append(f"== {start:#x}{' ' + names[start] if start in names else ''}: {reason}, size {fn.size(start) or 0:#x}{cut}")
+        lines, calls, _built = disassemble(mod, start, size, rels, names, to_ret=fn.size(start) is None)
+        out.extend(lines)
+        out.append("")
+        dumped += 1
+        if depth < a.depth:
+            for t in calls:
+                want(t, f"called by {start:#x}", depth + 1)
+    if queue:
+        out.append(f"(stopped at {a.max} functions; {len(queue)} more were queued: --max raises it)")
+    text = "\n".join(out) + "\n"
+    if a.out:
+        open(a.out, "w", encoding="utf-8").write(text)
+        print(f"{a.out}: {len(found)} class(es), {len(hits)} #{a.protocol} place(s), {dumped} function(s) dumped")
+    else:
+        sys.stdout.write(text)
+
+
+if __name__ == "__main__":
+    main()
