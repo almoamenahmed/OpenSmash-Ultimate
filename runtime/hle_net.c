@@ -170,8 +170,10 @@ static void test_room_save(void) {
 }
 
 static void ldn_signal(void) { if (L.event) kernel_signal_event(L.event); }
+static volatile LONG room_launches;   /* (SSBU_ROOM_TOURNEY: the sequence starts since this game made its room) */
 static void ldn_state_to(int state) {   /* (lock held) */
     if (net_log() && L.state != state) fprintf(stderr, "[net] ldn: state %d -> %d\n", L.state, state);
+    if (state == LS_AP_CREATED && L.state != LS_AP_CREATED) InterlockedExchange(&room_launches, 0);
     L.state = state;
     ldn_signal();
 }
@@ -742,7 +744,8 @@ int ldn_role(void) {
 
 /* ---- (experiment, SSBU_ROOM_TOURNEY=1) a Local Wireless room that plays the game's own Tourney ----
  * SSBU Arena's online Squad Strike, done for Tourney: as a Local Wireless room's match starts, the room
- * maker's game turns the current sequence from Smash (0x02010000, SEQUENCE_MELEE_NORMAL) into Tourney
+ * maker's game turns the current sequence from Smash (0x02010000, SEQUENCE_MELEE_NORMAL, which Local
+ * Wireless runs under too) into Tourney
  * (0x02040000: read off a 13.0.5 game, gpu_news.c's log), and the joiners' games follow the room
  * maker's sequence by themselves (as Arena saw with Squad Strike, its run cssp2). What each game then
  * does with the bracket is what this is to find out: the [tourney] lines and gpu_news.c's
@@ -752,7 +755,12 @@ int ldn_role(void) {
  *     Wireless room's): 0x710232fae0, SSBU Arena's 13.0.4 0x710232f690 as its 13.0.5 table maps it
  *     (Arena runtime/hostrt.c g_code_13_0_5, found by its fingerprint on a 13.0.5 dump);
  *   - the current sequence: 0x71053050f0 (gpu_news.c's; Arena's 13.0.4 0x71053040f0, one page on in 13.0.5);
- *   - this + 0x194 == 0: the state's first step, Arena's condition (layout taken as 13.0.4's). */
+ *   - this + 0x194 == 0: the state's first step, Arena's condition (layout taken as 13.0.4's).
+ * Making the room starts a sequence here too, with the network already made (a 13.0.5 run: Create a
+ * Room, then this state with 02010000 and the room made here; turned into Tourney there, the game went
+ * back to LocalTopScene with 02010000, no room). So the first start since this game made its room is the
+ * room's own and is left alone (room_launches, reset as the network is made); the next ones are the
+ * room's matches. Each start's number is logged, so a match that does not come through here shows. */
 #define LOCAL_LAUNCH     0x710232fae0ull
 #define CURRENT_SEQUENCE 0x71053050f0ull
 #define SEQ_SMASH   0x02010000u
@@ -768,11 +776,14 @@ static void room_launch(Cpu *c) {
     int role = ldn_role(), log = step == 0 && ++said <= 64;
     const char *who = role == 1 ? "made here" : role == 2 ? "joined" : "no room";
     if (step == 0) {
-        if (log) fprintf(stderr, "[tourney] a sequence starts: %08x (room role %d: %s)\n", seq, role, who);
-        if (role == 1 && seq == SEQ_SMASH) {
+        LONG n = role == 1 ? InterlockedIncrement(&room_launches) : 0;
+        if (log) fprintf(stderr, "[tourney] a sequence starts: %08x (room role %d: %s; start %ld since the room was made)\n", seq, role, who, (long)n);
+        if (role == 1 && seq == SEQ_SMASH && n == 1)
+            fprintf(stderr, "[tourney] the room's own start (Create a Room): left as it is\n");
+        else if (role == 1 && seq == SEQ_SMASH) {
             st32(CURRENT_SEQUENCE, SEQ_TOURNEY);
-            fprintf(stderr, "[tourney] this game made the room: the room's match starts the game's own Tourney (sequence %08x -> %08x)\n",
-                    SEQ_SMASH, SEQ_TOURNEY);
+            fprintf(stderr, "[tourney] this game made the room: start %ld, taken as the room's match, starts the game's own Tourney (sequence %08x -> %08x)\n",
+                    (long)n, SEQ_SMASH, SEQ_TOURNEY);
         }
         fflush(stderr);
     }
