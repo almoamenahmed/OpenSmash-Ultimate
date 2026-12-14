@@ -8,7 +8,8 @@ Then each found function is disassembled (with --depth: what it calls too, bread
 strings it loads and the vtable slots it reaches through noted where they are plain to see.
 
 Usage: rmc_find.py <nso> [--protocol 201] [--rtti Tournament] [--depth 1] [--max 300] [--vtable HEX] [--func HEX]
-                    [--out rmc.txt]
+                    [--table HEX[:COUNT] [--table-depth 2]] [--rtti-dump] [--out rmc.txt]
+       (with --vtable, --func or --table only those are dumped, unless --rtti-dump)
        (e.g. python tools\\dev\\rmc_find.py dump\\exefs\\main --out rmc_201.txt)
 """
 import argparse
@@ -196,6 +197,9 @@ def main():
     ap.add_argument("--max", type=int, default=300, help="functions dumped at most")
     ap.add_argument("--vtable", action="append", help="also dump this vtable's slots (hex; repeatable)")
     ap.add_argument("--func", action="append", help="also dump this function (hex; repeatable)")
+    ap.add_argument("--table", action="append", help="dump the functions a table of pointers holds: HEX[:COUNT] (repeatable)")
+    ap.add_argument("--table-depth", type=int, default=2, help="calls followed from each table entry (default 2)")
+    ap.add_argument("--rtti-dump", action="store_true", help="dump the RTTI classes' vtable functions too (default: list them)")
     ap.add_argument("--out")
     a = ap.parse_args()
     try:
@@ -235,7 +239,8 @@ def main():
             for i, t in enumerate(slots):
                 out.append(f"      [{i:2}] +{i * 8:#05x} {t:#x}{' ' + names[t] if t in names else ''}")
                 names.setdefault(t, f"{name}::slot{i}")
-                want(t, f"{name} vtable {vt:#x} slot {i}", 0)
+                if a.rtti_dump or not (a.table or a.func or a.vtable):
+                    want(t, f"{name} vtable {vt:#x} slot {i}", 0)
     out.append("")
 
     hits = movz_hits(mod, a.protocol)
@@ -270,7 +275,7 @@ def main():
             for i, t in enumerate(slots):
                 out.append(f"      [{i:2}] +{i * 8:#05x} {t:#x}{' ' + names[t] if t in names else ''}")
                 names.setdefault(t, f"vtable {vt:#x} slot{i}")
-                if len(holders) <= 40:
+                if len(holders) <= 40 and not (a.table or a.func or a.vtable):
                     want(t, f"vtable {vt:#x}{tname} slot {i} (built by {start:#x})", 0)
             if len(holders) > 40:
                 out.append("      (not dumped: too many functions load the number; rerun with --vtable to dump one)")
@@ -279,13 +284,25 @@ def main():
         for i, t in enumerate(vtable_slots(mod, rels, vt, mod.text)):
             want(t, f"vtable {vt:#x} slot {i} (--vtable)", 0)
     # (the holders themselves are dumped only when few, as a common number may be in many)
-    if len(holders) <= 40:
+    if len(holders) <= 40 and not (a.table or a.func or a.vtable):
         for start, hs in holders.items():
             want(start if start is not None else hs[0], f"loads #{a.protocol}", 0)
     else:
         out.append(f"  ({len(holders)} functions load #{a.protocol}: too many to dump them all)")
     for f in a.func or []:
         want(int(f, 16), "--func", 0)
+    for spec in a.table or []:   # (a table of function pointers: each entry, followed --table-depth calls deep)
+        base, _, count = spec.partition(":")
+        base, count = int(base, 16), int(count or "16", 0)
+        out.append(f"== table {base:#x}, {count} entries")
+        for i in range(count):
+            where = base + 8 * i
+            t = rels.get(where, mod.u64(where) if where + 8 <= len(mod.image) else 0)
+            known_code = mod.text.mem <= t < mod.text.end
+            out.append(f"  [{i:2}] {where:#x} -> {t:#x}{'' if known_code else ' (not code)'}{' (relocated)' if where in rels else ''}")
+            if known_code:
+                names.setdefault(t, f"table {base:#x}[{i}]")
+                want(t, f"table {base:#x} entry {i}", a.depth - a.table_depth)
     out.append("")
 
     dumped = 0
