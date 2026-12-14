@@ -10,6 +10,7 @@ strings it loads and the vtable slots it reaches through noted where they are pl
 Usage: rmc_find.py <nso> [--protocol 201] [--rtti Tournament] [--depth 1] [--max 300] [--vtable HEX] [--func HEX]
                     [--table HEX[:COUNT] [--table-depth 2]] [--rtti-dump] [--out rmc.txt]
        (with --vtable, --func or --table only those are dumped, unless --rtti-dump)
+       (--refs 52b65f0:0x78: the code that reaches that range - e.g. fills a table - and what it registers)
        (e.g. python tools\\dev\\rmc_find.py dump\\exefs\\main --out rmc_201.txt)
 """
 import argparse
@@ -117,6 +118,47 @@ STORES = {"str", "strb", "strh", "stp", "stur", "sturb", "sturh", "cmp", "cmn", 
           "b", "bl", "br", "blr", "ret", "cbz", "cbnz", "tbz", "tbnz", "nop", "prfm"}
 
 
+def refs_to(mod, rels, lo, hi):
+    """Addresses of the code that reaches [lo, hi): adrp + add/ldr/str within the next few instructions, directly or
+    through a relocated pointer (a GOT slot). A quick scan of the encodings, no disassembler: it can miss a form."""
+    import struct
+    text = bytes(mod.image[mod.text.mem:mod.text.end])
+    n = len(text) // 4
+    words = struct.unpack_from(f"<{n}I", text)
+    hits = []
+    for m in re.finditer(rb"[\x90\xb0\xd0\xf0\x10\x30\x50\x70]", text[3::4]):   # (adrp, adr)
+        i = m.start()
+        w = words[i]
+        pc = mod.text.mem + 4 * i
+        imm = ((w >> 5) & 0x7FFFF) << 2 | (w >> 29) & 3
+        if imm & 0x100000:
+            imm -= 0x200000
+        page = (pc & ~0xFFF) + (imm << 12) if w & 0x80000000 else pc + imm
+        if not w & 0x80000000 and lo <= page < hi:   # (adr straight at it)
+            hits.append(pc)
+            continue
+        rd = w & 31
+        for j in range(i + 1, min(i + 8, n)):
+            v = words[j]
+            rn = (v >> 5) & 31
+            if rn != rd:
+                continue
+            target = None
+            if v & 0xFF800000 == 0x91000000:                    # add xd, xn, #imm{, lsl #12}
+                target = page + (((v >> 10) & 0xFFF) << (12 if v & 0x400000 else 0))
+            elif v & 0xFFC00000 in (0xF9400000, 0xF9000000):    # ldr/str x, [xn, #imm*8]
+                target = page + ((v >> 10) & 0xFFF) * 8
+                if v & 0xFFC00000 == 0xF9400000 and target in rels and lo <= rels[target] < hi:
+                    hits.append(pc)
+                    break
+            elif v & 0xFFC00000 in (0xB9400000, 0xB9000000):    # ldr/str w, [xn, #imm*4]
+                target = page + ((v >> 10) & 0xFFF) * 4
+            if target is not None and lo <= target < hi:
+                hits.append(pc)
+                break
+    return hits
+
+
 def disassemble(mod, start, size, rels, names, to_ret=False):
     """Lines of disassembly, and the bl targets. Addresses built with adrp + add/ldr are worked out (strings
     shown; a pointer the module's relocations fill, as vtables' slots, shown with what it holds)."""
@@ -145,8 +187,10 @@ def disassemble(mod, start, size, rels, names, to_ret=False):
         dests = [r for r in regs[:2 if mn in ("ldp", "ldpsw", "ldnp", "ldxp", "ldaxp") else 1] if re.fullmatch(r"[xw]\d+", r)]
         dst = dests[0] if dests else None
         value = None
-        if mn == "adrp" and len(regs) >= 2 and regs[1].startswith("#"):
+        if mn in ("adrp", "adr") and len(regs) >= 2 and regs[1].startswith("#"):
             value = int(regs[1][1:], 0)
+            if mn == "adr":
+                built.append(value)
         elif mn == "add" and len(regs) >= 3 and regs[1] in known and regs[2].startswith("#"):
             value = known[regs[1]] + (int(regs[2][1:], 0) << (12 if len(regs) > 3 and regs[3] == "lsl #12" else 0))
             note = f"  ; = {value:#x}{' ' + names[value] if value in names else ''}"
@@ -165,6 +209,7 @@ def disassemble(mod, start, size, rels, names, to_ret=False):
                     note += f" holds {rels[t]:#x}{' ' + names[rels[t]] if rels[t] in names else ''}"
                     if mn == "ldr" and dst and dst.startswith("x"):
                         value = rels[t]
+                        built.append(value)
         elif mn == "bl" and regs[0].startswith("#"):
             t = int(regs[0][1:], 16)
             calls.append(t)
@@ -199,6 +244,7 @@ def main():
     ap.add_argument("--func", action="append", help="also dump this function (hex; repeatable)")
     ap.add_argument("--table", action="append", help="dump the functions a table of pointers holds: HEX[:COUNT] (repeatable)")
     ap.add_argument("--table-depth", type=int, default=2, help="calls followed from each table entry (default 2)")
+    ap.add_argument("--refs", action="append", help="dump the code that reaches a range: HEX[:LENGTH] (repeatable), and the functions it takes the addresses of")
     ap.add_argument("--rtti-dump", action="store_true", help="dump the RTTI classes' vtable functions too (default: list them)")
     ap.add_argument("--out")
     a = ap.parse_args()
@@ -220,12 +266,12 @@ def main():
 
     queue, why = [], {}
 
-    def want(addr, reason, depth):
+    def want(addr, reason, depth, take=False):
         start = fn.holding(addr)
         if start is None:
             start = addr
         if start not in why:
-            why[start] = (reason, depth)
+            why[start] = (reason, depth, take)
             queue.append(start)
 
     found = classes(mod, rels, a.rtti)
@@ -239,7 +285,7 @@ def main():
             for i, t in enumerate(slots):
                 out.append(f"      [{i:2}] +{i * 8:#05x} {t:#x}{' ' + names[t] if t in names else ''}")
                 names.setdefault(t, f"{name}::slot{i}")
-                if a.rtti_dump or not (a.table or a.func or a.vtable):
+                if a.rtti_dump or not (a.table or a.func or a.vtable or a.refs):
                     want(t, f"{name} vtable {vt:#x} slot {i}", 0)
     out.append("")
 
@@ -275,7 +321,7 @@ def main():
             for i, t in enumerate(slots):
                 out.append(f"      [{i:2}] +{i * 8:#05x} {t:#x}{' ' + names[t] if t in names else ''}")
                 names.setdefault(t, f"vtable {vt:#x} slot{i}")
-                if len(holders) <= 40 and not (a.table or a.func or a.vtable):
+                if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs):
                     want(t, f"vtable {vt:#x}{tname} slot {i} (built by {start:#x})", 0)
             if len(holders) > 40:
                 out.append("      (not dumped: too many functions load the number; rerun with --vtable to dump one)")
@@ -284,7 +330,7 @@ def main():
         for i, t in enumerate(vtable_slots(mod, rels, vt, mod.text)):
             want(t, f"vtable {vt:#x} slot {i} (--vtable)", 0)
     # (the holders themselves are dumped only when few, as a common number may be in many)
-    if len(holders) <= 40 and not (a.table or a.func or a.vtable):
+    if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs):
         for start, hs in holders.items():
             want(start if start is not None else hs[0], f"loads #{a.protocol}", 0)
     else:
@@ -298,27 +344,44 @@ def main():
         for i in range(count):
             where = base + 8 * i
             t = rels.get(where, mod.u64(where) if where + 8 <= len(mod.image) else 0)
-            known_code = mod.text.mem <= t < mod.text.end
+            known_code = t != 0 and mod.text.mem <= t < mod.text.end
             out.append(f"  [{i:2}] {where:#x} -> {t:#x}{'' if known_code else ' (not code)'}{' (relocated)' if where in rels else ''}")
             if known_code:
                 names.setdefault(t, f"table {base:#x}[{i}]")
                 want(t, f"table {base:#x} entry {i}", a.depth - a.table_depth)
+        if not any(rels.get(base + 8 * i) for i in range(count)):
+            out.append("  (nothing in the file: filled while the game runs; --refs finds the code that fills it)")
+    for spec in a.refs or []:   # (the code that reaches a range: e.g. what fills a table at run time)
+        lo, _, length = spec.partition(":")
+        lo = int(lo, 16)
+        hi = lo + int(length or "8", 0)
+        hits = refs_to(mod, rels, lo, hi)
+        out.append(f"== code reaching {lo:#x}-{hi:#x}: {len(hits)} place(s)")
+        for h in hits:
+            start = fn.holding(h)
+            out.append(f"  {h:#x} in function {start:#x}" if start is not None else f"  {h:#x}")
+            want(h, f"reaches {lo:#x} (at {h:#x})", a.depth - a.table_depth, take=True)
     out.append("")
 
     dumped = 0
     while queue and dumped < a.max:
         start = queue.pop(0)
-        reason, depth = why[start]
+        reason, depth, take = why[start]
         size = fn.size(start)
         cut = ""
         if size is None or size > MAX_FUNC:
             cut = f" (shown: the first {MAX_FUNC:#x} bytes)" if size else " (extent unknown: to the first ret, br or udf)"
             size = MAX_FUNC
         out.append(f"== {start:#x}{' ' + names[start] if start in names else ''}: {reason}, size {fn.size(start) or 0:#x}{cut}")
-        lines, calls, _built = disassemble(mod, start, size, rels, names, to_ret=fn.size(start) is None)
+        lines, calls, built = disassemble(mod, start, size, rels, names, to_ret=fn.size(start) is None)
         out.extend(lines)
         out.append("")
         dumped += 1
+        if take:   # (--refs: the functions whose addresses it takes - callbacks it registers - are wanted too)
+            for v in dict.fromkeys(built):
+                if v and mod.text.mem <= v < mod.text.end:
+                    names.setdefault(v, f"taken by {start:#x}")
+                    want(v, f"address taken by {start:#x}", depth)
         if depth < a.depth:
             for t in calls:
                 want(t, f"called by {start:#x}", depth + 1)
