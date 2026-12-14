@@ -1074,6 +1074,23 @@ static uint32_t ut_game_events(NexServer *s, NexConn *c, NexIn *in, NexOut *out)
     int n = v && *v ? tourney_event_kinds(v, kinds, 16) : 0;
     if (!n) { no_u32(out, 0); return 0; }   /* (as before: an empty list, the parameter not read) */
     uint64_t from = nex_date(2000, 1, 1, 0, 0, 0), to = nex_date(2099, 12, 31, 23, 59, 59);
+    const char *dates = getenv("SSBU_TOURNEY_DATES");   /* "near": from a day ago to a week ahead (UTC), not 2000-2099 */
+    if (dates && !strcmp(dates, "near")) {
+        time_t now = time(NULL), a = now - 86400, b = now + 7 * 86400;
+        struct tm g;
+#ifdef _WIN32
+        gmtime_s(&g, &a);
+#else
+        gmtime_r(&a, &g);
+#endif
+        from = nex_date(g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour, g.tm_min, g.tm_sec);
+#ifdef _WIN32
+        gmtime_s(&g, &b);
+#else
+        gmtime_r(&b, &g);
+#endif
+        to = nex_date(g.tm_year + 1900, g.tm_mon + 1, g.tm_mday, g.tm_hour, g.tm_min, g.tm_sec);
+    }
     no_u32(out, (uint32_t)n);
     for (int i = 0; i < n; i++) {
         uint32_t k = kinds[i];
@@ -1095,8 +1112,9 @@ static uint32_t ut_game_events(NexServer *s, NexConn *c, NexIn *in, NexOut *out)
     size_t at = 0;
     for (int i = 0; i < n && at < sizeof list - 12; i++) at += (size_t)snprintf(list + at, sizeof list - at, "%s%u", i ? "," : "", kinds[i]);
     list[at] = 0;
-    nex_log(s, 1, "110/11 GetGameEvents: %d made-up event(s) sent, kinds %s (SSBU_TOURNEY_EVENTS=%s%s), %zu bytes", n, list, v,
-            n == 16 ? "; 16 at most" : "", out->n);
+    nex_log(s, 1, "110/11 GetGameEvents: %d made-up event(s) sent, kinds %s (SSBU_TOURNEY_EVENTS=%s%s), open %llu-%02llu-%02llu to %llu-%02llu-%02llu, %zu bytes",
+            n, list, v, n == 16 ? "; 16 at most" : "", (unsigned long long)(from >> 26), (unsigned long long)(from >> 22 & 15), (unsigned long long)(from >> 17 & 31),
+            (unsigned long long)(to >> 26), (unsigned long long)(to >> 22 & 15), (unsigned long long)(to >> 17 & 31), out->n);
     return 0;
 }
 static uint32_t ut_9(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
@@ -1119,14 +1137,17 @@ static uint32_t ut_10(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
     return 0;
 }
 static uint32_t ds_get_meta(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
-    (void)s; (void)c; (void)out;
+    (void)c; (void)out;
     NexIn p = ni_struct(in, NULL);
     if (in->err) return NEX_EINVAL;
-    ni_u64(&p);
+    uint64_t data_id = ni_u64(&p);
     NexIn t = ni_struct(&p, NULL);
     if (p.err) return NEX_EINVAL;
-    ni_u64(&t); ni_u16(&t);
+    uint64_t owner = ni_u64(&t);
+    uint32_t slot = ni_u16(&t);
     if (t.err) return NEX_EINVAL;
+    const char *probe = getenv("SSBU_TOURNEY_EVENTS");   /* (with the Tourney probe on: which object the game asked for) */
+    if (probe && *probe) nex_log(s, 1, "115/8 GetMeta: data id %llu, owner %llu, slot %u: not found", (unsigned long long)data_id, (unsigned long long)owner, slot);
     return NEX_DATASTORE_NOT_FOUND;
 }
 /* ---- fighter records: DataStore 82 posts one, 84 gives them back (tools/nex/services.py Powers) ---- */

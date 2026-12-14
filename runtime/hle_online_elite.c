@@ -367,11 +367,49 @@ static void lua_probe_install(void) {
             "main+0x38fb8d0 could not be hooked: no probe", lua_watch[0] ? "; every call of " : "", lua_watch, lua_force[0] ? "; forced: " : "", lua_force);
 }
 
+/* ---- (probe, SSBU_TIME_LOG=1) the SDK's own date conversions, where the game has them (the ones OpenSmash implements
+ * natively log themselves, hle_env.c): their argument and answer. Each is looked up by name: absent, not hooked. */
+static const char *const time_fn_names[] = {
+    "_ZN2nn4time18ToPosixTimeFromUtcERKNS0_12CalendarTimeE",                                        /* PosixTime (const CalendarTime &) */
+    "_ZN2nn4time11ToPosixTimeEPiPNS0_9PosixTimeEiRKNS0_12CalendarTimeERKNS0_12TimeZoneRuleE",      /* (count*, out*, n, cal, rule) */
+    "_ZN2nn4time19ToCalendarTimeInUtcERKNS0_9PosixTimeE",                                          /* CalendarTime (const PosixTime &) */
+};
+static u64 time_fn_original[3];
+static void time_fn_log(Cpu *c, int i) {
+    u64 a0 = c->x[0], a1 = c->x[1], a3 = c->x[3], lr = c->x[30];
+    char cal[40] = "", where[96];
+    u64 calp = i == 0 ? a0 : i == 1 ? a3 : 0;
+    if (calp && lua_ok(calp, 8))
+        snprintf(cal, sizeof cal, "%04d-%02d-%02d %02d:%02d:%02d", *P(i16, calp), *P(i8, calp + 2), *P(i8, calp + 3), *P(i8, calp + 4), *P(i8, calp + 5), *P(i8, calp + 6));
+    long long in = i == 2 && lua_ok(a0, 8) ? (long long)*P(i64, a0) : 0;
+    rt_lookup(time_fn_original[i])(c);
+    long long outv = i == 0 ? (long long)c->x[0] : i == 1 && lua_ok(a1, 8) ? (long long)*P(i64, a1) : 0;
+    static volatile long lines;
+    if (lines++ >= 400) return;
+    if (i == 2) fprintf(stderr, "[time] %s: clock %lld, by %s\n", "ToCalendarTimeInUtc", in, rt_describe(lr - 4, where, sizeof where));
+    else fprintf(stderr, "[time] %s: %s -> clock %lld, by %s\n", i ? "ToPosixTime (a zone's rule)" : "ToPosixTimeFromUtc", cal, outv, rt_describe(lr - 4, where, sizeof where));
+    fflush(stderr);
+}
+static void time_fn_0(Cpu *c) { time_fn_log(c, 0); }
+static void time_fn_1(Cpu *c) { time_fn_log(c, 1); }
+static void time_fn_2(Cpu *c) { time_fn_log(c, 2); }
+static void time_probe_install(void) {
+    const char *on = getenv("SSBU_TIME_LOG");
+    if (!on || strcmp(on, "1")) return;
+    GuestFn *fns[3] = {time_fn_0, time_fn_1, time_fn_2};
+    for (int i = 0; i < 3; i++) {
+        u64 at = rt_symbol(time_fn_names[i]);
+        time_fn_original[i] = at ? rt_hook_function(at, rt_native(fns[i], "date conversion (probe)")) : 0;
+        fprintf(stderr, "[time] SSBU_TIME_LOG=1: %s %s\n", time_fn_names[i], !at ? "is not in the game" : time_fn_original[i] ? "logged" : "found, not hookable");
+    }
+}
+
 void service_probe_install(void) {
     static int done;
     if (done) return;
     done = 1;
     lua_probe_install();
+    time_probe_install();
     const char *mp = getenv("SSBU_MSG_PROBE");
     if (mp && !strcmp(mp, "1")) {
         msg_trace = getenv("SSBU_MSG_TRACE");

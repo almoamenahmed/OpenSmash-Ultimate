@@ -157,13 +157,34 @@ HLE(_ZN2nn4time26StandardNetworkSystemClock14GetCurrentTimeEPNS0_9PosixTimeE) { 
  * (the SDK keeps the whole SteadyClockTimePoint in its own frame). Callers leave x8 as it was, so
  * writing a point there overwrote whatever x8 pointed at (the Spirit Board's data: a crash). */
 HLE(_ZN2nn4time19StandardSteadyClock3nowEv) { c->x[0] = (u64)steady_seconds(); }
+/* (probe, SSBU_TIME_LOG=1) the game's conversions between clock times and calendar dates: Online > Tourney showed its
+ * event's dates as 12/31 (Wed.) 19:00, clock time 0 in US Eastern time, so the event's times reached the game as 0 */
+static int time_log(void) {
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("SSBU_TIME_LOG"); on = v && !strcmp(v, "1"); }
+    return on;
+}
+static void time_log_calendar(const char *what, Cpu *c, i64 posix) {
+    static volatile long lines, traces;
+    if (!time_log() || lines++ >= 400) return;
+    char where[96];
+    struct tm g;
+    time_t t = (time_t)posix;
+    int ok = gmtime_s(&g, &t) == 0;
+    fprintf(stderr, "[time] %s: clock %lld (%04d-%02d-%02d %02d:%02d:%02d UTC), by %s\n", what, (long long)posix, ok ? g.tm_year + 1900 : 0,
+            ok ? g.tm_mon + 1 : 0, ok ? g.tm_mday : 0, ok ? g.tm_hour : 0, ok ? g.tm_min : 0, ok ? g.tm_sec : 0, rt_describe(c->x[30] - 4, where, sizeof where));
+    if (posix == 0 && traces++ < 6) rt_backtrace();
+    fflush(stderr);
+}
 HLE(_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeE) {
+    time_log_calendar("ToCalendarTime", c, (i64)ld64(c->x[2]));
     calendar(c->x[0], c->x[1], (i64)ld64(c->x[2]));
     c->x[0] = 0;
 }
 /* Time-zone rules come from system data that is not needed: the host's zone is used. */
 HLE(_ZN2nn4time16LoadTimeZoneRuleEPNS0_12TimeZoneRuleERKNS0_12LocationNameE) { c->x[0] = 0; }
 HLE(_ZN2nn4time14ToCalendarTimeEPNS0_12CalendarTimeEPNS0_22CalendarAdditionalInfoERKNS0_9PosixTimeERKNS0_12TimeZoneRuleE) {
+    time_log_calendar("ToCalendarTime (a zone's rule)", c, (i64)ld64(c->x[2]));
     calendar(c->x[0], c->x[1], (i64)ld64(c->x[2]));
     c->x[0] = 0;
 }
@@ -172,8 +193,18 @@ HLE(_ZN2nn4time11ToPosixTimeEPiPNS0_9PosixTimeEiRKNS0_12CalendarTimeE) {   /* (c
     struct tm lt = {0};
     lt.tm_year = (i16)ld16(cal) - 1900; lt.tm_mon = (i8)ld8(cal + 2) - 1; lt.tm_mday = (i8)ld8(cal + 3);
     lt.tm_hour = (i8)ld8(cal + 4); lt.tm_min = (i8)ld8(cal + 5); lt.tm_sec = (i8)ld8(cal + 6); lt.tm_isdst = -1;
-    if (c->x[2] >= 1) st64(c->x[1], (u64)mktime(&lt));
+    time_t made = mktime(&lt);
+    if (c->x[2] >= 1) st64(c->x[1], (u64)made);
     st32(c->x[0], c->x[2] >= 1);
+    if (time_log()) {
+        static volatile long lines;
+        char where[96];
+        if (lines++ < 400) {
+            fprintf(stderr, "[time] ToPosixTime: %04d-%02d-%02d %02d:%02d:%02d -> clock %lld, by %s\n", (i16)ld16(cal), (i8)ld8(cal + 2), (i8)ld8(cal + 3),
+                    (i8)ld8(cal + 4), (i8)ld8(cal + 5), (i8)ld8(cal + 6), (long long)made, rt_describe(c->x[30] - 4, where, sizeof where));
+            fflush(stderr);
+        }
+    }
     c->x[0] = 0;
 }
 /* ClockSnapshot, 0xD0 bytes: two clock contexts { s64 offset; SteadyClockTimePoint }, user and
