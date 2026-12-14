@@ -1264,6 +1264,73 @@ static uint32_t ds_95(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
  * SSBU_T201=<n>: each call is logged with its parameters whole and answered with n zero bytes (0: an empty answer);
  * SSBU_T201_<method>=<hex>: that method answered with these bytes instead. Unset: not implemented, as ever.
  * SSBU_T201=auto: each answered in the form the game reads (SSBU_T201_JOIN=<n>: what 9, joining, answers). */
+/* What the server knows of the joined player, for the status it answers (SSBU_T201=auto): the game's listener for
+ * notifications 201000-201999 (0x171f9d0) keeps param1 as the match id once (param2 0 the first time) and param2 as
+ * the state; the status's D byte is the server's phase, and the game polls status (12) while D is below that state. */
+static struct { uint64_t pid, event; uint32_t match; int state; uint8_t elem[96]; size_t elen; } t201_me;
+static void t201_pushed(uint32_t type, uint64_t p1, uint64_t p2) {
+    if (type < 201000 || type > 201999) return;
+    if (!t201_me.match && (uint32_t)p2) return;   /* (as the game: dropped) */
+    if (t201_me.match && t201_me.match != (uint32_t)p1) return;
+    t201_me.match = (uint32_t)p1;
+    t201_me.state = (uint8_t)p2;
+}
+static unsigned long t201_env(const char *name, unsigned long dflt) {
+    const char *v = getenv(name);
+    return v && *v ? strtoul(v, NULL, 0) : dflt;
+}
+/* The status (method 12's answer, read by 0x2b03a0; its use in the scene: 0x170a1a0, 0x16c5200):
+ * Structure {u32 A, u32 B, u8 C, u8 D, u32 E, Map<u32, MatchInfo>, Map<u32, PlayerInfo>}, every structure with its header.
+ *   C: 0, 2 or 3 (3 skips a check, 0x172bcc0); D: the phase (here the last state pushed);
+ *   MatchInfo {u32 id, u32, u8 inactive (0: counted), u8 stage (0xff: none), u8, List<u32> pids, u8, u64};
+ *   PlayerInfo {u32 pid, u64 account, u32 (1500), u16 (350), u8, u8 (<=2), u8 (<=4), List<the join's player entry> (<=2)}.
+ * The game sizes the bracket from the first status only: per match 2 pids (1v1) with 8, 16 or 32 players, or 4 pids with
+ * 16-64. SSBU_T201_PLAYERS (8), SSBU_T201_PER_MATCH (2), SSBU_T201_A/B/C/E (0), SSBU_T201_D (default: the state),
+ * SSBU_T201_ACCOUNT (the u64 of each player; default its pid). The other players are made up: pids 100001 and on. */
+static const char *t201_status(NexOut *out) {
+    static char how[160];
+    unsigned long players = t201_env("SSBU_T201_PLAYERS", 8), per = t201_env("SSBU_T201_PER_MATCH", 2);
+    if (players < 2 || players > 64) players = 8;
+    if (per != 2 && per != 4) per = 2;
+    if (players % per) players -= players % per;
+    uint32_t pids[64];
+    pids[0] = (uint32_t)t201_me.pid;
+    for (unsigned long i = 1; i < players; i++) pids[i] = 100000 + (uint32_t)i;
+    uint32_t match = t201_me.match ? t201_me.match : 1;
+    int d = t201_me.state >= 0 && t201_me.state < 0xff ? t201_me.state : 0;
+    const char *dv = getenv("SSBU_T201_D");
+    if (dv && *dv) d = (int)strtoul(dv, NULL, 0);
+    size_t at = no_struct_begin(out, 0);
+    no_u32(out, (uint32_t)t201_env("SSBU_T201_A", 0)); no_u32(out, (uint32_t)t201_env("SSBU_T201_B", 0));
+    no_u8(out, (uint32_t)t201_env("SSBU_T201_C", 0)); no_u8(out, (uint32_t)d); no_u32(out, (uint32_t)t201_env("SSBU_T201_E", 0));
+    unsigned long matches = players / per;
+    no_u32(out, (uint32_t)matches);
+    for (unsigned long m = 0; m < matches; m++) {   /* (the player's own match first, with the id pushed to it) */
+        uint32_t id = m ? match + (uint32_t)m : match;
+        no_u32(out, id);
+        size_t mi = no_struct_begin(out, 0);
+        no_u32(out, id); no_u32(out, 1); no_u8(out, 0); no_u8(out, 0xff); no_u8(out, 0);
+        no_u32(out, (uint32_t)per);
+        for (unsigned long k = 0; k < per; k++) no_u32(out, pids[m * per + k]);
+        no_u8(out, 0); no_u64(out, 0);
+        no_struct_end(out, mi);
+    }
+    no_u32(out, (uint32_t)players);
+    const char *acc = getenv("SSBU_T201_ACCOUNT");
+    for (unsigned long i = 0; i < players; i++) {
+        no_u32(out, pids[i]);
+        size_t pi = no_struct_begin(out, 0);
+        no_u32(out, pids[i]);
+        no_u64(out, acc && *acc && !i ? strtoull(acc, NULL, 0) : pids[i]);
+        no_u32(out, 1500); no_u16(out, 350); no_u8(out, 0); no_u8(out, 0); no_u8(out, 0);
+        if (t201_me.elen) { no_u32(out, 1); no_put(out, t201_me.elem, t201_me.elen); }   /* (the join's own entry, for all) */
+        else no_u32(out, 0);
+        no_struct_end(out, pi);
+    }
+    no_struct_end(out, at);
+    snprintf(how, sizeof how, "a status: phase D %d, %lu players in %lu matches of %lu (own match %u)", d, players, matches, per, match);
+    return how;
+}
 /* SSBU_T201_NOTIFY: notifications sent to the player once joined, one every SSBU_T201_NOTIFY_GAP seconds (default 5),
  * the first 5 s after joining. A comma-separated list (at most 64) of TYPE[-TYPE2][:P1[:P2[:P3]]]: notification
  * {source: the player, TYPE, param1 P1 (default: the event), param2 P2 (default 1), text "", param3 P3 (default 0)};
@@ -1310,6 +1377,7 @@ static void t201_probe_tick(NexServer *s) {
     if (!(gap > 0)) gap = 5;
     const T201Push *it = &t201_probe.item[t201_probe.at++];
     nex_notify(s, &t201_probe.pid, 1, it->type, t201_probe.pid, it->p1, it->p2, "", it->p3);
+    t201_pushed(it->type, it->p1, it->p2);
     nex_log(s, 1, "201 probe: notification %u (param1 %llu, param2 %llu, param3 %llu) sent (%d of %d; next in %.0f s)", it->type,
             (unsigned long long)it->p1, (unsigned long long)it->p2, (unsigned long long)it->p3, t201_probe.at, t201_probe.n, gap);
     t201_probe.next = s->now + gap;
@@ -1341,27 +1409,31 @@ static uint32_t t201_answer(NexServer *s, NexConn *c, NexIn *in, NexOut *out, un
     }
     if (!strcmp(getenv("SSBU_T201"), "auto")) {
         /* The forms the game's TournamentProtocolClient reads (tools/dev/rmc_find.py on 13.0.5): methods 9, 10, 11, 13 and
-         * 14 answer a u32; 12 a structure {u32, u32, u8, u8, u32, Map<u32, TournamentMatchInfo>,
-         * Map<u32, TournamentPlayerInfo>}, here with nothing in either map; the others are read as nothing at all. */
+         * 14 answer a u32; 12 a structure: the status, t201_status; the others are read as nothing at all. */
         const char *how = "nothing";
         if (method == 9) {
             /* (SSBU_T201_NOTIFY: once joined, the server sends this player notifications of the given types one by one,
              * to find which the tournament waits for; the event's id read from the request) */
             uint64_t event = 0;
             if (n >= 13) for (int i = 7; i >= 0; i--) event = event << 8 | in->d[in->end - n + 5 + i];
+            memset(&t201_me, 0, sizeof t201_me);
+            t201_me.pid = c->pid; t201_me.event = event; t201_me.state = 0xff;
+            {   /* (the request's first player entry, a structure: header at 23, after {u64, u32, u16, count}) */
+                const uint8_t *b = in->d + in->end - n;
+                if (n >= 28) {
+                    size_t len = 5 + ((size_t)b[24] | (size_t)b[25] << 8 | (size_t)b[26] << 16 | (size_t)b[27] << 24);
+                    if (23 + len <= n && len <= sizeof t201_me.elem) { memcpy(t201_me.elem, b + 23, len); t201_me.elen = len; }
+                }
+            }
             t201_probe_start(s, c->pid, event);
-            const char *v = getenv("SSBU_T201_JOIN");   /* (what joining answers: an id or a result, not known yet) */
-            no_u32(out, v && *v ? (uint32_t)strtoul(v, NULL, 0) : 0);
-            how = "u32 (SSBU_T201_JOIN, else 0)";
+            /* (what joining answers: an entry id; 0 is taken as "the tourney has ended") */
+            no_u32(out, (uint32_t)t201_env("SSBU_T201_JOIN", 1));
+            how = "u32 (SSBU_T201_JOIN, else 1)";
         } else if (method == 10 || method == 11 || method == 13 || method == 14) {
-            no_u32(out, 0);
-            how = "u32 0";
+            no_u32(out, 1);   /* (the game's callbacks take 0 from 13 and 14 as an error) */
+            how = "u32 1";
         } else if (method == 12) {
-            size_t at = no_struct_begin(out, 0);
-            no_u32(out, 0); no_u32(out, 0); no_u8(out, 0); no_u8(out, 0); no_u32(out, 0);
-            no_u32(out, 0); no_u32(out, 0);   /* (both maps empty) */
-            no_struct_end(out, at);
-            how = "an empty status";
+            how = t201_status(out);
         }
         nex_log(s, 1, "201/%u from pid %llu (%zu B): %s -> %s (SSBU_T201=auto)", method, (unsigned long long)c->pid, n, n ? hex : "(nothing)", how);
         return 0;
