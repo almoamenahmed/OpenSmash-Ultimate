@@ -11,6 +11,7 @@ Usage: rmc_find.py <nso> [--protocol 201] [--rtti Tournament] [--depth 1] [--max
                     [--table HEX[:COUNT] [--table-depth 2]] [--rtti-dump] [--out rmc.txt]
        (with --vtable, --func or --table only those are dumped, unless --rtti-dump)
        (--const 201000-201999: the functions that build those numbers, e.g. notification types they compare)
+       (--access 138@1700000-1760000: the code there that reads or writes [xN, #0x138], e.g. an object's state)
        (--refs 52b65f0:0x78: the code that reaches that range - e.g. fills a table - and what it registers)
        (e.g. python tools\\dev\\rmc_find.py dump\\exefs\\main --out rmc_201.txt)
 """
@@ -206,6 +207,18 @@ def const_hits(mod, lo, hi):
     return out
 
 
+def field_access(mod, off, lo, hi):
+    """Loads and stores at [xN, #off] (any base register; stp/ldp: the pair's first word there) in code lo-hi.
+    [(address, mnemonic, operands)]"""
+    import capstone
+    cs = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+    cs.skipdata = True
+    rx = re.compile(r"\[x\d+, #%s\]" % re.escape(hex(off)))
+    lo, hi = max(lo, mod.text.mem), min(hi, mod.text.end)
+    return [(a, mn, ops) for a, _s, mn, ops in cs.disasm_lite(bytes(mod.image[lo:hi]), lo)
+            if mn.startswith(("ld", "st")) and rx.search(ops)]
+
+
 def disassemble(mod, start, size, rels, names, to_ret=False):
     """Lines of disassembly, and the bl targets. Addresses built with adrp + add/ldr are worked out (strings
     shown; a pointer the module's relocations fill, as vtables' slots, shown with what it holds)."""
@@ -296,6 +309,8 @@ def main():
     ap.add_argument("--callers-depth", type=int, default=3, help="levels of callers followed up (default 3)")
     ap.add_argument("--const", action="append", help="list (and dump) the functions that build a number in LO-HI (repeatable)")
     ap.add_argument("--const-dump", type=int, default=40, help="dump --const's functions when at most this many (default 40)")
+    ap.add_argument("--access", action="append", help="list the loads and stores at one field offset in a code range, and dump the functions that store it: OFF@LO-HI (hex; repeatable)")
+    ap.add_argument("--access-dump", type=int, default=30, help="dump --access's storing functions when at most this many (default 30)")
     ap.add_argument("--rtti-dump", action="store_true", help="dump the RTTI classes' vtable functions too (default: list them)")
     ap.add_argument("--out")
     a = ap.parse_args()
@@ -336,7 +351,7 @@ def main():
             for i, t in enumerate(slots):
                 out.append(f"      [{i:2}] +{i * 8:#05x} {t:#x}{' ' + names[t] if t in names else ''}")
                 names.setdefault(t, f"{name}::slot{i}")
-                if a.rtti_dump or not (a.table or a.func or a.vtable or a.refs or a.const or a.callers):
+                if a.rtti_dump or not (a.table or a.func or a.vtable or a.refs or a.const or a.callers or a.access):
                     want(t, f"{name} vtable {vt:#x} slot {i}", 0)
     out.append("")
 
@@ -372,7 +387,7 @@ def main():
             for i, t in enumerate(slots):
                 out.append(f"      [{i:2}] +{i * 8:#05x} {t:#x}{' ' + names[t] if t in names else ''}")
                 names.setdefault(t, f"vtable {vt:#x} slot{i}")
-                if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs or a.const or a.callers):
+                if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs or a.const or a.callers or a.access):
                     want(t, f"vtable {vt:#x}{tname} slot {i} (built by {start:#x})", 0)
             if len(holders) > 40:
                 out.append("      (not dumped: too many functions load the number; rerun with --vtable to dump one)")
@@ -381,7 +396,7 @@ def main():
         for i, t in enumerate(vtable_slots(mod, rels, vt, mod.text)):
             want(t, f"vtable {vt:#x} slot {i} (--vtable)", 0)
     # (the holders themselves are dumped only when few, as a common number may be in many)
-    if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs or a.const or a.callers):
+    if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs or a.const or a.callers or a.access):
         for start, hs in holders.items():
             want(start if start is not None else hs[0], f"loads #{a.protocol}", 0)
     else:
@@ -437,6 +452,25 @@ def main():
                 want(start if start is not None else hs[0][0], f"builds a constant in {lo}-{hi}", a.depth)
         else:
             out.append(f"  (more than {a.const_dump} functions: listed, not dumped; --const-dump raises it)")
+    for spec in a.access or []:   # (who reads and writes one field of an object: e.g. a state the code waits on)
+        off, _, rng = spec.partition("@")
+        off = int(off, 16)
+        lo, _, hi = rng.partition("-")
+        lo, hi = (int(lo, 16), int(hi, 16)) if rng else (mod.text.mem, mod.text.end)
+        hits = field_access(mod, off, lo, hi)
+        storers = {}
+        out.append(f"== loads and stores at #{off:#x} in {lo:#x}-{hi:#x}: {len(hits)}")
+        for h, mn, ops in hits:
+            start = fn.holding(h)
+            kind = "store" if mn.startswith("st") else "load "
+            out.append(f"  {kind} {h:#x} in {start:#x}: {mn} {ops}" if start is not None else f"  {kind} {h:#x}: {mn} {ops}")
+            if kind == "store":
+                storers.setdefault(start if start is not None else h, h)
+        if len(storers) <= a.access_dump:
+            for start, h in storers.items():
+                want(start, f"stores #{off:#x} (at {h:#x})", a.depth)
+        else:
+            out.append(f"  ({len(storers)} storing functions: listed, not dumped; --access-dump raises it)")
     for spec in a.table or []:   # (a table of function pointers: each entry, followed --table-depth calls deep)
         base, _, count = spec.partition(":")
         base, count = int(base, 16), int(count or "16", 0)
