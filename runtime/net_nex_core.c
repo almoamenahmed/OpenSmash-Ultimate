@@ -1282,11 +1282,13 @@ static unsigned long t201_env(const char *name, unsigned long dflt) {
 /* The status (method 12's answer, read by 0x2b03a0; its use in the scene: 0x170a1a0, 0x16c5200):
  * Structure {u32 A, u32 B, u8 C, u8 D, u32 E, Map<u32, MatchInfo>, Map<u32, PlayerInfo>}, every structure with its header.
  *   C: 0, 2 or 3 (3 skips a check, 0x172bcc0); D: the phase (here the last state pushed);
- *   MatchInfo {u32 id, u32, u8 inactive (0: counted), u8 stage (0xff: none), u8, List<u32> pids, u8, u64};
+ *   MatchInfo {u32 id, u32, u8 round (the game's own match must be in round D; its bracket size counts round 0's),
+ *     u8 stage (0xff: none), u8, List<u32> pids, u8, u64};
  *   PlayerInfo {u32 pid, u64 account, u32 (1500), u16 (350), u8, u8 (<=2), u8 (<=4), List<the join's player entry> (<=2)}.
  * The game sizes the bracket from the first status only: per match 2 pids (1v1) with 8, 16 or 32 players, or 4 pids with
  * 16-64. SSBU_T201_PLAYERS (8), SSBU_T201_PER_MATCH (2), SSBU_T201_A/B/C/E (0), SSBU_T201_D (default: the state),
- * SSBU_T201_ACCOUNT (the u64 of each player; default its pid). The other players are made up: pids 100001 and on. */
+ * SSBU_T201_ACCOUNT (the player's own u64, the local
+ * account's key: the game finds itself by it; default its pid), SSBU_T201_ROUND (each match's round; default D). The other players are made up: pids 100001 and on. */
 static const char *t201_status(NexOut *out) {
     static char how[160];
     unsigned long players = t201_env("SSBU_T201_PLAYERS", 8), per = t201_env("SSBU_T201_PER_MATCH", 2);
@@ -1304,12 +1306,13 @@ static const char *t201_status(NexOut *out) {
     no_u32(out, (uint32_t)t201_env("SSBU_T201_A", 0)); no_u32(out, (uint32_t)t201_env("SSBU_T201_B", 0));
     no_u8(out, (uint32_t)t201_env("SSBU_T201_C", 0)); no_u8(out, (uint32_t)d); no_u32(out, (uint32_t)t201_env("SSBU_T201_E", 0));
     unsigned long matches = players / per;
+    unsigned long round = t201_env("SSBU_T201_ROUND", (unsigned long)d);   /* (each match's round: the game looks for its own in round D) */
     no_u32(out, (uint32_t)matches);
     for (unsigned long m = 0; m < matches; m++) {   /* (the player's own match first, with the id pushed to it) */
         uint32_t id = m ? match + (uint32_t)m : match;
         no_u32(out, id);
         size_t mi = no_struct_begin(out, 0);
-        no_u32(out, id); no_u32(out, 1); no_u8(out, 0); no_u8(out, 0xff); no_u8(out, 0);
+        no_u32(out, id); no_u32(out, 1); no_u8(out, (uint32_t)round); no_u8(out, 0xff); no_u8(out, 0);
         no_u32(out, (uint32_t)per);
         for (unsigned long k = 0; k < per; k++) no_u32(out, pids[m * per + k]);
         no_u8(out, 0); no_u64(out, 0);

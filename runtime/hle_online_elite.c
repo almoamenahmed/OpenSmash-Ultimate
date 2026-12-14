@@ -404,12 +404,73 @@ static void time_probe_install(void) {
     }
 }
 
+/* ---- (probe, SSBU_TOURNEY_PROBE=1) the tourney's "my match" check, main+0x172bcc0 (13.0.5) ----
+ * check(st = tourney scene+0x540, the status's copy): the local user's account key, the u64 at +0x28 of the selected
+ * user record ([main+0x593b580]: the selected index at +0x7300, -1 the first record, else record 1 + index, 0xcc0
+ * apart), is looked for among the status's players (vector at st+0x28, 0x330 apart: +0 the u32 id, +8 the u64
+ * account); the match holding that player's id (vector at st+0x10, 0x40 apart: +8 its round, +0x28 its ids) must be in
+ * round D (st+9). Logged: the key, each player's id and account, the result: what the server must answer. */
+#define TOURNEY_CHECK 0x172bcc0ull
+static u64 tourney_check_original;
+static void tourney_check(Cpu *c) {
+    u64 st = c->x[0], lr = c->x[30];
+    char line[1024];
+    int n = 0;
+    u64 users = 0, rec = 0, key = 0;
+    if (lua_ok(rt_module_main.base + 0x593b580, 8)) users = *P(u64, rt_module_main.base + 0x593b580);
+    if (users && lua_ok(users + 0x7300, 4)) {
+        int idx = *P(int, users + 0x7300);
+        rec = idx == -1 ? users : users + 0xcc0 + 0xcc0ull * (u64)(unsigned)idx;
+        if (lua_ok(rec + 0x28, 8)) key = *P(u64, rec + 0x28);
+    }
+    n += snprintf(line + n, sizeof line - n, "account key %#llx (%llu)", (unsigned long long)key, (unsigned long long)key);
+    if (lua_ok(st, 0x40)) {
+        u64 pb = *P(u64, st + 0x28), pe = *P(u64, st + 0x30), mb = *P(u64, st + 0x10), me = *P(u64, st + 0x18);
+        n += snprintf(line + n, sizeof line - n, "; D %u; players:", *P(u8, st + 9));
+        for (u64 e = pb; e < pe && e - pb < 0x330ull * 8 && lua_ok(e, 0x10) && n < 700; e += 0x330)
+            n += snprintf(line + n, sizeof line - n, " %u/%#llx", *P(u32, e), (unsigned long long)*P(u64, e + 8));
+        n += snprintf(line + n, sizeof line - n, "; matches:");
+        for (u64 e = mb; e < me && e - mb < 0x40ull * 4 && lua_ok(e, 0x38) && n < 900; e += 0x40) {
+            u64 lb = *P(u64, e + 0x28), le = *P(u64, e + 0x30);
+            n += snprintf(line + n, sizeof line - n, " #%u round %u [", *P(u32, e), *P(u8, e + 8));
+            for (u64 q = lb; q < le && q - lb < 16 && lua_ok(q, 4); q += 4) n += snprintf(line + n, sizeof line - n, "%s%u", q == lb ? "" : " ", *P(u32, q));
+            n += snprintf(line + n, sizeof line - n, "]");
+        }
+    }
+    /* (the server in this process answers the status with this key for the player's own entry: SSBU_T201_ACCOUNT,
+     * unless set; it takes it from the next status on) */
+    static u64 told;
+    const char *acc = getenv("SSBU_T201_ACCOUNT");
+    if (key && key != told && (!acc || !*acc || told)) {
+        char kv[64];
+        snprintf(kv, sizeof kv, "SSBU_T201_ACCOUNT=%llu", (unsigned long long)key);
+        _putenv(kv);
+        told = key;
+        fprintf(stderr, "[tourney] the server's status now names this account key for the player (%s)\n", kv);
+    }
+    c->x[30] = lr;
+    rt_lookup(tourney_check_original)(c);
+    static volatile long lines;
+    if (lines++ < 60) { fprintf(stderr, "[tourney] my-match check: %s -> %s\n", line, c->x[0] & 1 ? "TRUE" : "false"); fflush(stderr); }
+}
+static void tourney_probe_install(void) {
+    const char *on = getenv("SSBU_TOURNEY_PROBE");
+    if (!on || strcmp(on, "1")) return;
+    if (!rt_module_main.build_id || strcmp(rt_module_main.build_id, "21450C647B8C5940ED5B68218EA128FD3C5D597D")) {
+        fprintf(stderr, "[tourney] SSBU_TOURNEY_PROBE=1: not 13.0.5's main: no probe\n");
+        return;
+    }
+    tourney_check_original = rt_hook_function(rt_module_main.base + TOURNEY_CHECK, rt_native(tourney_check, "tourney my-match check (probe)"));
+    fprintf(stderr, "[tourney] SSBU_TOURNEY_PROBE=1: the my-match check (main+0x172bcc0) %s\n", tourney_check_original ? "is logged" : "could not be hooked");
+}
+
 void service_probe_install(void) {
     static int done;
     if (done) return;
     done = 1;
     lua_probe_install();
     time_probe_install();
+    tourney_probe_install();
     const char *mp = getenv("SSBU_MSG_PROBE");
     if (mp && !strcmp(mp, "1")) {
         msg_trace = getenv("SSBU_MSG_TRACE");
