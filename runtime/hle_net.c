@@ -765,9 +765,15 @@ int ldn_role(void) {
 #define CURRENT_SEQUENCE 0x71053050f0ull
 #define SEQ_SMASH   0x02010000u
 #define SEQ_TOURNEY 0x02040000u
+#define SEQ_SQUAD   0x02020000u   /* (Squad Strike, SEQUENCE_MELEE_TEAM_COMPE) */
+/* SSBU_ROOM_TOURNEY=1: Tourney, at the room's later starts (its matches). SSBU_ROOM_TOURNEY=squad, a control: Squad
+ * Strike at the room's own start (Create a Room), where SSBU Arena turns it (a 13.0.5 run showed a room's matches start
+ * no sequence here: the room's start is its whole session, character select and matches; Tourney put there went back
+ * to LocalTopScene). Squad Strike taken there as in Arena says the hook works and Tourney alone refuses a room. */
 static u64 room_launch_original;
-static int room_tourney_on;
-int room_tourney_now(void) { return room_tourney_on && ld32(CURRENT_SEQUENCE) == SEQ_TOURNEY; }
+static int room_tourney_on, room_swap_at_create;
+static u32 room_swap_to = SEQ_TOURNEY;
+int room_tourney_now(void) { return room_tourney_on && ld32(CURRENT_SEQUENCE) == room_swap_to; }
 static void room_launch(Cpu *c) {
     static int said;   /* (a log cap only: a race costs a line) */
     u64 self = c->x[0];
@@ -778,12 +784,13 @@ static void room_launch(Cpu *c) {
     if (step == 0) {
         LONG n = role == 1 ? InterlockedIncrement(&room_launches) : 0;
         if (log) fprintf(stderr, "[tourney] a sequence starts: %08x (room role %d: %s; start %ld since the room was made)\n", seq, role, who, (long)n);
-        if (role == 1 && seq == SEQ_SMASH && n == 1)
-            fprintf(stderr, "[tourney] the room's own start (Create a Room): left as it is\n");
+        if (role == 1 && seq == SEQ_SMASH && (n == 1) != room_swap_at_create)
+            fprintf(stderr, "[tourney] start %ld: left as it is\n", (long)n);
         else if (role == 1 && seq == SEQ_SMASH) {
-            st32(CURRENT_SEQUENCE, SEQ_TOURNEY);
-            fprintf(stderr, "[tourney] this game made the room: start %ld, taken as the room's match, starts the game's own Tourney (sequence %08x -> %08x)\n",
-                    (long)n, SEQ_SMASH, SEQ_TOURNEY);
+            st32(CURRENT_SEQUENCE, room_swap_to);
+            fprintf(stderr, "[tourney] this game made the room: start %ld (%s) starts %s (sequence %08x -> %08x)\n", (long)n,
+                    n == 1 ? "the room's own, Create a Room" : "taken as the room's match",
+                    room_swap_to == SEQ_SQUAD ? "Squad Strike" : "the game's own Tourney", SEQ_SMASH, room_swap_to);
         }
         fflush(stderr);
     }
@@ -798,7 +805,8 @@ void room_tourney_install(void) {
     if (done) return;
     done = 1;
     const char *on = getenv("SSBU_ROOM_TOURNEY");
-    if (!on || strcmp(on, "1")) return;
+    if (on && !_stricmp(on, "squad")) { room_swap_to = SEQ_SQUAD; room_swap_at_create = 1; }
+    else if (!on || strcmp(on, "1")) return;
     room_launch_original = rt_hook_function(LOCAL_LAUNCH, rt_native(room_launch, "room tourney: local launch"));
     if (!room_launch_original) {
         fprintf(stderr, "[tourney] SSBU_ROOM_TOURNEY=1: %#llx is not the start of a function here: the experiment is off\n",
@@ -806,8 +814,10 @@ void room_tourney_install(void) {
         return;
     }
     room_tourney_on = 1;
-    fprintf(stderr, "[tourney] SSBU_ROOM_TOURNEY=1: a Local Wireless room made here starts the game's own Tourney (hook at %#llx); "
-            "its matches are left to the game's own netcode (no rollback)\n", (unsigned long long)LOCAL_LAUNCH);
+    fprintf(stderr, "[tourney] SSBU_ROOM_TOURNEY=%s: a Local Wireless room made here starts %s (%s; hook at %#llx); "
+            "its matches are left to the game's own netcode (no rollback)\n", on,
+            room_swap_to == SEQ_SQUAD ? "Squad Strike (the control)" : "the game's own Tourney",
+            room_swap_at_create ? "as the room is made" : "at its matches", (unsigned long long)LOCAL_LAUNCH);
 }
 
 HLE(_ZN2nn3ldn14GetNetworkInfoEPNS0_11NetworkInfoE) { LDN_TRACE;
