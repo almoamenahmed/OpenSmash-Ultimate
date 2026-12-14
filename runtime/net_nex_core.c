@@ -1117,22 +1117,47 @@ static uint32_t ut_game_events(NexServer *s, NexConn *c, NexIn *in, NexOut *out)
             (unsigned long long)(to >> 26), (unsigned long long)(to >> 22 & 15), (unsigned long long)(to >> 17 & 31), out->n);
     return 0;
 }
+/* Up to n numbers (base 10, or hex with 0x) from an environment variable, separated by commas: how many were given */
+static int env_numbers(const char *name, uint32_t *v, int n) {
+    const char *t = getenv(name);
+    int k = 0;
+    while (t && *t && k < n) {
+        char *e;
+        unsigned long x = strtoul(t, &e, (t[0] == '0' && (t[1] | 32) == 'x') ? 16 : 10);
+        if (e == t) break;
+        v[k++] = (uint32_t)x;
+        t = *e == ',' ? e + 1 : e;
+        if (*e != ',') break;
+    }
+    return k;
+}
+/* 110/9 {u32, u32, String} -> {u32, u32, u32}: zeros; the game hands the answer back in 110/10
+ * (SSBU_UT9=a,b,c: these numbers instead, a probe for Online > Tourney) */
 static uint32_t ut_9(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
-    (void)s; (void)c;
+    (void)c;
     NexIn p = ni_struct(in, NULL);
     if (in->err) return NEX_EINVAL;
-    ni_u32(&p); ni_u32(&p); ni_str(&p);
+    uint32_t a = ni_u32(&p), b = ni_u32(&p); ni_str(&p);
     if (p.err) return NEX_EINVAL;
+    uint32_t v[3] = {0, 0, 0};
+    int n = env_numbers("SSBU_UT9", v, 3);
+    if (n) nex_log(s, 1, "110/9 (%u, %u): answered %u, %u, %u (SSBU_UT9)", a, b, v[0], v[1], v[2]);
     size_t at = no_struct_begin(out, 0);
-    no_u32(out, 0); no_u32(out, 0); no_u32(out, 0);
+    no_u32(out, v[0]); no_u32(out, v[1]); no_u32(out, v[2]);
     no_struct_end(out, at);
     return 0;
 }
+/* 110/10 {{u32, u32, u32} (110/9's answer), i32} -> {bool, u32} (kinnay's wiki): the bytes 00 00 FF FF FF FF, as ever
+ * (SSBU_UT10=b,n: a one-byte bool b and u32 n instead, a probe for Online > Tourney) */
 static uint32_t ut_10(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
-    (void)s; (void)c;
+    (void)c;
     in->p = in->end;
+    uint32_t v[2] = {0, 0xFFFFFFFFu};
+    int n = env_numbers("SSBU_UT10", v, 2);
+    if (n) nex_log(s, 1, "110/10: answered %s, %u (SSBU_UT10)", v[0] ? "true" : "false", v[1]);
     size_t at = no_struct_begin(out, 0);
-    no_u16(out, 0); no_u32(out, 0xFFFFFFFFu);
+    if (n) { no_u8(out, v[0] != 0); no_u32(out, v[1]); }
+    else { no_u16(out, 0); no_u32(out, 0xFFFFFFFFu); }
     no_struct_end(out, at);
     return 0;
 }
