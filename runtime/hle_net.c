@@ -758,14 +758,17 @@ int ldn_role(void) {
 #define SEQ_SMASH   0x02010000u
 #define SEQ_TOURNEY 0x02040000u
 static u64 room_launch_original;
+static int room_tourney_on;
+int room_tourney_now(void) { return room_tourney_on && ld32(CURRENT_SEQUENCE) == SEQ_TOURNEY; }
 static void room_launch(Cpu *c) {
     static int said;   /* (a log cap only: a race costs a line) */
-    u32 seq = ld32(CURRENT_SEQUENCE), step = ld32(c->x[0] + 0x194);
-    int role = ldn_role();
+    u64 self = c->x[0];
+    if (!self) { rt_call(c, room_launch_original); return; }
+    u32 seq = ld32(CURRENT_SEQUENCE), step = ld32(self + 0x194);
+    int role = ldn_role(), log = step == 0 && ++said <= 64;
+    const char *who = role == 1 ? "made here" : role == 2 ? "joined" : "no room";
     if (step == 0) {
-        if (++said <= 64)
-            fprintf(stderr, "[tourney] a sequence starts: %08x (room role %d: %s)\n", seq, role,
-                    role == 1 ? "made here" : role == 2 ? "joined" : "no room");
+        if (log) fprintf(stderr, "[tourney] a sequence starts: %08x (room role %d: %s)\n", seq, role, who);
         if (role == 1 && seq == SEQ_SMASH) {
             st32(CURRENT_SEQUENCE, SEQ_TOURNEY);
             fprintf(stderr, "[tourney] this game made the room: the room's match starts the game's own Tourney (sequence %08x -> %08x)\n",
@@ -774,6 +777,10 @@ static void room_launch(Cpu *c) {
         fflush(stderr);
     }
     rt_call(c, room_launch_original);
+    if (log) {   /* (what the game made of it, every role: a joiner's own sequence says whether it followed the room maker) */
+        fprintf(stderr, "[tourney] after the start: sequence %08x, step %u (room role %d: %s)\n", ld32(CURRENT_SEQUENCE), ld32(self + 0x194), role, who);
+        fflush(stderr);
+    }
 }
 void room_tourney_install(void) {
     static int done;
@@ -787,8 +794,9 @@ void room_tourney_install(void) {
                 (unsigned long long)LOCAL_LAUNCH);
         return;
     }
-    fprintf(stderr, "[tourney] SSBU_ROOM_TOURNEY=1: a Local Wireless room made here starts the game's own Tourney (hook at %#llx)\n",
-            (unsigned long long)LOCAL_LAUNCH);
+    room_tourney_on = 1;
+    fprintf(stderr, "[tourney] SSBU_ROOM_TOURNEY=1: a Local Wireless room made here starts the game's own Tourney (hook at %#llx); "
+            "its matches are left to the game's own netcode (no rollback)\n", (unsigned long long)LOCAL_LAUNCH);
 }
 
 HLE(_ZN2nn3ldn14GetNetworkInfoEPNS0_11NetworkInfoE) { LDN_TRACE;

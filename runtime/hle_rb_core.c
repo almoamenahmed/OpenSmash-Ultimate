@@ -5764,6 +5764,7 @@ static int online_setup(u64 st) {
     if (!ok) here_quiet_until = now_ms() + 60000.0;
     return ok;
 }
+int room_tourney_now(void);   /* (hle_net.c: SSBU_ROOM_TOURNEY) */
 static int online_setup_try(u64 st) {
     online_forget("a new match set-up");
     u8 mode = ld8(MELEE_INFO);
@@ -5775,6 +5776,10 @@ static int online_setup_try(u64 st) {
          * rollback, the room's other game the peer) */
         peers = lw_room_others(seen, 8);
         if (!peers) { fprintf(stderr, "[rb] online: a match of melee mode %u (not an Online one, no Local Wireless room): played here alone\n", mode); return 0; }
+        if (room_tourney_now()) {   /* (SSBU_ROOM_TOURNEY, hle_net.c: a bracket's match need not be the other game's; no link) */
+            fprintf(stderr, "[rb] online: a Tourney match in a Local Wireless room (SSBU_ROOM_TOURNEY): left to the game's own netcode\n");
+            return 0;
+        }
         what = "a Local Wireless room's match";
     } else peers = net_recent_peers(seen, 8, 30000);
     if (!readable(st, 0x460)) return 0;

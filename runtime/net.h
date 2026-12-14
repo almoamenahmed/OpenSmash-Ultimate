@@ -157,6 +157,9 @@ int ldn_role(void);
 /* (hle_net.c, an experiment: SSBU_ROOM_TOURNEY=1) a Local Wireless room's maker starts the game's
  * own Tourney instead of Smash. Installed once, as the game mounts its data. */
 void room_tourney_install(void);
+/* (hle_net.c) Whether SSBU_ROOM_TOURNEY is on and the game's current sequence is Tourney now: rollback
+ * leaves such a room's matches to the game's own netcode. */
+int room_tourney_now(void);
 
 /* ---- rollback netplay's messages (SSBU_RB_NET=relay, runtime/hle_rb_relay.c) -----------------
  * The rollback link's messages travel as datagrams between the virtual port NET_RB_PORT of two
