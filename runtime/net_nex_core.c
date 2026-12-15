@@ -1479,9 +1479,10 @@ static void t201_bracket_result(NexServer *s, const uint8_t *b, size_t n) {
     const char *force = getenv("SSBU_T201_RESULT");
     int won = force && !strcmp(force, "win") ? 1 : force && !strcmp(force, "lose") ? 0 : win == (uint32_t)t201_me.pid;
     int r = t201_round_of(t201_br.mine);
-    if (!won || t201_br.mine == 1) {
+    unsigned long end_after = t201_env("SSBU_T201_END_AFTER", 0);   /* (a test: the tourney over after this many rounds played, won or not) */
+    if (!won || t201_br.mine == 1 || (end_after && (unsigned long)r + 1 >= end_after)) {
         t201_br.over = 1; t201_br.cur = r + 1;
-        nex_log(s, 1, "201 bracket: round %d %s (winner pid %u%s): the tourney is over; status C 3, D %d", r, won ? "won, the final" : "lost",
+        nex_log(s, 1, "201 bracket: round %d %s (winner pid %u%s): the tourney is over; status C 3, D %d", r, !won ? "lost" : t201_br.mine == 1 ? "won, the final" : "won (SSBU_T201_END_AFTER: ended here)",
                 win, force && *force ? ", SSBU_T201_RESULT" : "", t201_br.cur);
     } else {
         t201_br.list[t201_br.mine][0] = (uint32_t)t201_me.pid;   /* (the made-up matches of round r: decided as they stand) */
