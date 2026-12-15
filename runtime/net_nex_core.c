@@ -1067,6 +1067,65 @@ static int tourney_event_kinds(const char *v, uint32_t *kinds, int max) {
     }
     return n;
 }
+/* The event's rules (SSBU_TOURNEY_RULES=1; unset: the four maps empty, as before), as the game's parser 0x171ff00 reads them:
+ * the event's Map<String, Variant> (A) and Map<String, List<Variant>> (B), each period's two of the same (C, D). Every
+ * scalar the parser reads is overwritten (a key left out is 0, not the menu's default) and its list buffer is not
+ * cleared between keys, so each list key is sent, empty or not. Integers: Variant 1 (s64).
+ * SSBU_TOURNEY_STOCK (3), SSBU_TOURNEY_TIME (420 s), SSBU_TOURNEY_MELEE_RULE (1, a guess: stock), SSBU_TOURNEY_HP (150),
+ * SSBU_TOURNEY_STAGES: "id[:form],..." the stage list (form 0 normal, 1 Battlefield, 2 Omega; the ids' numbering is not
+ * known yet: unset, none sent), SSBU_TOURNEY_FIGHTERS: "id,..." fighter_flags (unset: none). */
+static unsigned long tr_env(const char *name, unsigned long dflt) {
+    const char *v = getenv(name);
+    return v && *v ? strtoul(v, NULL, 0) : dflt;
+}
+static void tr_int(NexOut *o, const char *key, int64_t v) { no_str(o, key); no_u8(o, 1); no_u64(o, (uint64_t)v); }
+static void tr_list(NexOut *o, const char *key, const int64_t *v, int n) {
+    no_str(o, key); no_u32(o, (uint32_t)n);
+    for (int i = 0; i < n; i++) { no_u8(o, 1); no_u64(o, (uint64_t)v[i]); }
+}
+static int tr_parse(const char *v, int64_t *a, int64_t *b, int max) {   /* "x[:y],..." */
+    int n = 0;
+    while (v && *v && n < max) {
+        char *e;
+        long x = strtol(v, &e, 0);
+        if (e == v) break;
+        long y = 0;
+        if (*e == ':') { const char *f = e + 1; y = strtol(f, &e, 0); }
+        a[n] = x; if (b) b[n] = y; n++;
+        if (*e != ',') break;
+        v = e + 1;
+    }
+    return n;
+}
+static int tourney_rules_on(void) { const char *v = getenv("SSBU_TOURNEY_RULES"); return v && !strcmp(v, "1"); }
+static void tourney_event_maps(NexOut *o) {
+    if (!tourney_rules_on()) { no_u32(o, 0); no_u32(o, 0); return; }
+    no_u32(o, 5);
+    tr_int(o, "amiibo", 0); tr_int(o, "operation_id", 1); tr_int(o, "spirits", 0); tr_int(o, "team", 0);
+    tr_int(o, "tournament_entry_max_seconds", (int64_t)tr_env("SSBU_TOURNEY_ENTRY_SECONDS", 60));
+    int64_t st[64], sf[64], fi[128];
+    int ns = tr_parse(getenv("SSBU_TOURNEY_STAGES"), st, sf, 64), nf = tr_parse(getenv("SSBU_TOURNEY_FIGHTERS"), fi, NULL, 128);
+    no_u32(o, 3);
+    tr_list(o, "competition_stage_flags", st, ns);
+    tr_list(o, "competition_stage_type", sf, ns);
+    tr_list(o, "fighter_flags", fi, nf);
+}
+static void tourney_period_maps(NexOut *o) {
+    if (!tourney_rules_on()) { no_u32(o, 0); no_u32(o, 0); return; }
+    no_u32(o, 19);
+    tr_int(o, "body_option", 0); tr_int(o, "body_size", 0); tr_int(o, "camera", 0); tr_int(o, "charge", 0);
+    tr_int(o, "defence_reaction", 10); tr_int(o, "drop_bomb", 0); tr_int(o, "head_option", 0);
+    tr_int(o, "hp", (int64_t)tr_env("SSBU_TOURNEY_HP", 150)); tr_int(o, "is_suddendeath", 1);
+    tr_int(o, "item_appear", 0); tr_int(o, "melee_kind", (int64_t)tr_env("SSBU_TOURNEY_MELEE_KIND", 0));
+    tr_int(o, "melee_rule", (int64_t)tr_env("SSBU_TOURNEY_MELEE_RULE", 1)); tr_int(o, "scaledown_stage", 1);
+    tr_int(o, "speed", 0); tr_int(o, "stage_gimmick", 0); tr_int(o, "state_option", 0);
+    tr_int(o, "stock", (int64_t)tr_env("SSBU_TOURNEY_STOCK", 3)); tr_int(o, "time_sec", (int64_t)tr_env("SSBU_TOURNEY_TIME", 420));
+    tr_int(o, "weight", 0);
+    no_u32(o, 6);
+    tr_list(o, "item_flags", NULL, 0);
+    tr_list(o, "prize_index", NULL, 0); tr_list(o, "prize_param0", NULL, 0); tr_list(o, "prize_param1", NULL, 0);
+    tr_list(o, "prize_type", NULL, 0); tr_list(o, "prize_value", NULL, 0);
+}
 static uint32_t ut_game_events(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
     (void)c; (void)in;
     const char *v = getenv("SSBU_TOURNEY_EVENTS");
@@ -1098,12 +1157,12 @@ static uint32_t ut_game_events(NexServer *s, NexConn *c, NexIn *in, NexOut *out)
         no_u32(out, k); no_u32(out, k); no_u16(out, k);
         no_str(out, "OpenSmash"); no_str(out, "");
         no_u64(out, from); no_u64(out, from); no_u64(out, to); no_u64(out, to);
-        no_u32(out, 0); no_u32(out, 0);   /* the two maps: empty */
+        tourney_event_maps(out);          /* the two maps (empty unless SSBU_TOURNEY_RULES=1) */
         no_u32(out, 1);                   /* one period */
         size_t pat = no_struct_begin(out, 0);
         no_u32(out, k); no_u32(out, k);
         no_u64(out, from); no_u64(out, to);
-        no_u32(out, 0); no_u32(out, 0);
+        tourney_period_maps(out);
         no_u32(out, k);
         no_struct_end(out, pat);
         no_struct_end(out, at);
@@ -1112,8 +1171,8 @@ static uint32_t ut_game_events(NexServer *s, NexConn *c, NexIn *in, NexOut *out)
     size_t at = 0;
     for (int i = 0; i < n && at < sizeof list - 12; i++) at += (size_t)snprintf(list + at, sizeof list - at, "%s%u", i ? "," : "", kinds[i]);
     list[at] = 0;
-    nex_log(s, 1, "110/11 GetGameEvents: %d made-up event(s) sent, kinds %s (SSBU_TOURNEY_EVENTS=%s%s), open %llu-%02llu-%02llu to %llu-%02llu-%02llu, %zu bytes",
-            n, list, v, n == 16 ? "; 16 at most" : "", (unsigned long long)(from >> 26), (unsigned long long)(from >> 22 & 15), (unsigned long long)(from >> 17 & 31),
+    nex_log(s, 1, "110/11 GetGameEvents: %d made-up event(s) sent%s, kinds %s (SSBU_TOURNEY_EVENTS=%s%s), open %llu-%02llu-%02llu to %llu-%02llu-%02llu, %zu bytes",
+            n, tourney_rules_on() ? " with rules (SSBU_TOURNEY_RULES=1)" : "", list, v, n == 16 ? "; 16 at most" : "", (unsigned long long)(from >> 26), (unsigned long long)(from >> 22 & 15), (unsigned long long)(from >> 17 & 31),
             (unsigned long long)(to >> 26), (unsigned long long)(to >> 22 & 15), (unsigned long long)(to >> 17 & 31), out->n);
     return 0;
 }
@@ -1288,7 +1347,8 @@ static unsigned long t201_env(const char *name, unsigned long dflt) {
  * The game sizes the bracket from the first status only: per match 2 pids (1v1) with 8, 16 or 32 players, or 4 pids with
  * 16-64. SSBU_T201_PLAYERS (8), SSBU_T201_PER_MATCH (2), SSBU_T201_A/B/C/E (0), SSBU_T201_D (default: the state),
  * SSBU_T201_ACCOUNT (the player's own u64, the local
- * account's key: the game finds itself by it; default its pid), SSBU_T201_ROUND (each match's round; default D). The other players are made up: pids 100001 and on. */
+ * account's key: the game finds itself by it; default its pid), SSBU_T201_ROUND (every match's round, no history; default: round 0's
+ * matches plus the player's own of rounds 1..D). The other players are made up: pids 100001 and on. */
 static const char *t201_status(NexOut *out) {
     static char how[160];
     unsigned long players = t201_env("SSBU_T201_PLAYERS", 8), per = t201_env("SSBU_T201_PER_MATCH", 2);
@@ -1306,13 +1366,32 @@ static const char *t201_status(NexOut *out) {
     no_u32(out, (uint32_t)t201_env("SSBU_T201_A", 0)); no_u32(out, (uint32_t)t201_env("SSBU_T201_B", 0));
     no_u8(out, (uint32_t)t201_env("SSBU_T201_C", 0)); no_u8(out, (uint32_t)d); no_u32(out, (uint32_t)t201_env("SSBU_T201_E", 0));
     unsigned long matches = players / per;
-    unsigned long round = t201_env("SSBU_T201_ROUND", (unsigned long)d);   /* (each match's round: the game looks for its own in round D) */
-    no_u32(out, (uint32_t)matches);
-    for (unsigned long m = 0; m < matches; m++) {   /* (the player's own match first, with the id pushed to it) */
-        uint32_t id = m ? match + (uint32_t)m : match;
+    /* The bracket's history: round 0's matches always (round byte 0: the game seeds its bracket chart, 0x237ee50, from
+     * them alone and finds the player there; with none it throws out_of_range), and for D > 0 the player's own match of
+     * each later round 1..D, the current one (round D) first: the my-match check (0x172bcc0) takes the first match with
+     * the player's pid and wants its round to be D. SSBU_T201_ROUND=<n>: the old form, every match in round n, no history. */
+    const char *rv = getenv("SSBU_T201_ROUND");
+    int old = rv && *rv;
+    unsigned long round0 = old ? strtoul(rv, NULL, 0) : 0;
+    unsigned long later = old ? 0 : (unsigned long)d;
+    for (unsigned long r = 1; r <= later; r++) if ((1ul << r) * per / 2 >= players) { later = r - 1; break; }   /* (no round past the final) */
+    no_u32(out, (uint32_t)(matches + later));
+    for (unsigned long r = later; r >= 1; r--) {
+        uint32_t id = r == later ? match : match + 1000 + (uint32_t)r;
         no_u32(out, id);
         size_t mi = no_struct_begin(out, 0);
-        no_u32(out, id); no_u32(out, 1); no_u8(out, (uint32_t)round); no_u8(out, 0xff); no_u8(out, 0);
+        no_u32(out, id); no_u32(out, 1); no_u8(out, (uint32_t)r); no_u8(out, 0xff); no_u8(out, 0);
+        no_u32(out, (uint32_t)per);
+        no_u32(out, pids[0]);
+        for (unsigned long k = 1; k < per; k++) no_u32(out, pids[((k << r) * (per / 2)) % players]);   /* (an opponent from another round-0 match) */
+        no_u8(out, 0); no_u64(out, 0);
+        no_struct_end(out, mi);
+    }
+    for (unsigned long m = 0; m < matches; m++) {   /* (round 0; the player's own match first, with the id pushed to it when it is current) */
+        uint32_t id = later ? match + 1 + (uint32_t)m : (m ? match + (uint32_t)m : match);
+        no_u32(out, id);
+        size_t mi = no_struct_begin(out, 0);
+        no_u32(out, id); no_u32(out, 1); no_u8(out, (uint32_t)round0); no_u8(out, 0xff); no_u8(out, 0);
         no_u32(out, (uint32_t)per);
         for (unsigned long k = 0; k < per; k++) no_u32(out, pids[m * per + k]);
         no_u8(out, 0); no_u64(out, 0);
@@ -1331,7 +1410,8 @@ static const char *t201_status(NexOut *out) {
         no_struct_end(out, pi);
     }
     no_struct_end(out, at);
-    snprintf(how, sizeof how, "a status: phase D %d, %lu players in %lu matches of %lu (own match %u)", d, players, matches, per, match);
+    snprintf(how, sizeof how, "a status: phase D %d, %lu players in %lu matches of %lu (own match %u), %lu later round(s)%s", d, players, matches, per, match,
+             later, acc && *acc ? "" : ", own account key unknown (SSBU_T201_ACCOUNT unset)");
     return how;
 }
 /* SSBU_T201_NOTIFY: notifications sent to the player once joined, one every SSBU_T201_NOTIFY_GAP seconds (default 5),
