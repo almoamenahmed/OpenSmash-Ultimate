@@ -376,6 +376,42 @@ static uint32_t mm_auto(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
     const char *part = c->has_part ? c->part : NULL;
     double mine = nex_rating_of(s, c->pid);
     if (s->store.refresh) s->store.refresh(s->store.ctx, part, (uint32_t)mine, NULL);
+    /* A player in a running Tourney bracket: its match's gathering, by the bracket and nothing else (2026-12-15). The
+     * game's tourney 109/40 (game_mode 12, min = max 2, policy 0x5f, flags 0x0a10: run b46baac4 :2147) need not name
+     * the match, and the search below would pair any two players of the same part by rating - with several matches
+     * starting together, the wrong two. Open, part, room, criteria and targets don't count: the owner closes it
+     * (109/1) once its own station wait ends (b46baac4 :2260), and a late opponent must still land in it, not alone in
+     * another. The first of the two to search opens it, the other joins it; join() sends 3001 both ways, and Pia
+     * meshes the two stations from those, as in Quickplay. A made-up opponent never comes: the station wait times out. */
+    uint64_t tag;
+    uint32_t tid, key;
+    if (nex_t201_tag(s, c->pid, source->game_mode, &tag, &tid, &key)) {
+        NexSession *found = NULL;
+        int n = s->store.count(s->store.ctx);
+        for (int i = 0; i < n && !found; i++) {
+            NexSession *ms = s->store.at(s->store.ctx, i);
+            if (ms->t201_tag == tag) found = ms;
+        }
+        if (found && s->store.claim && !has_pid(found, c->pid) && !s->store.claim(s->store.ctx, found)) {
+            nex_log(s, 1, "tourney match: gathering %u (tid %u, match %u) could not be entered: pid %llu opens another", found->gid, tid, key,
+                    (unsigned long long)c->pid);
+            found = NULL;
+        }
+        uint32_t found_gid = found ? found->gid : 0;
+        leave_others(s, c, found);
+        if (found_gid) found = get(s, found_gid);
+        if (found) {
+            nex_session_free(source);
+            nex_log(s, 1, "tourney match: pid %llu joined gathering %u (tid %u, match %u)", (unsigned long long)c->pid, found->gid, tid, key);
+        } else {
+            source->t201_tag = tag;
+            found = new_session(s, c, source);
+            nex_log(s, 1, "tourney match: pid %llu opened gathering %u (tid %u, match %u)", (unsigned long long)c->pid, found->gid, tid, key);
+        }
+        join(s, c, found, h.message);
+        encode_session(s, out, found, 1);
+        return 0;
+    }
     uint32_t refused[8], nrefused = 0;   /* (gatherings the store could not enter: another game filled them first) */
 again:;
     /* The best gathering: the nearest tier first - 0 near and in the rating window, 1 near outside it, 2 far (by
@@ -388,7 +424,7 @@ again:;
     int n = s->store.count(s->store.ctx);
     for (int i = 0; i < n; i++) {
         NexSession *ms = s->store.at(s->store.ctx, i);
-        if (!same_part(ms->part, part) || !ms->open || has_pid(ms, c->pid)) continue;
+        if (!same_part(ms->part, part) || !ms->open || has_pid(ms, c->pid) || ms->t201_tag) continue;   /* (a tourney match's: not for Quickplay) */
         int no = 0;
         for (uint32_t k = 0; k < nrefused; k++) if (refused[k] == ms->gid) no = 1;
         if (no) continue;
@@ -486,8 +522,27 @@ static uint32_t mm_join(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
     NexSession *var; \
     uint32_t e_ = managed(s, c, gid_, &var); \
     if (e_) return e_;
+/* SSBU_T201_SHARED_BUFFER=1 (off by default; 2026-12-15, kept ready for the first two-window Tourney): 109/1 and
+ * 109/11 from a member of a tourney match's gathering that is not its owner are taken and dropped, not refused with
+ * PermissionDenied. The tourney's app buffer holds the sender's own account key (b46baac4 :2254), so the joining game
+ * may well send its own; Quickplay's games don't, through the same handler. The owner's buffer is the one kept. */
+static int shared_member(NexServer *s, NexConn *c, uint32_t gid, uint32_t method) {
+    const char *v = getenv("SSBU_T201_SHARED_BUFFER");
+    NexSession *ms = get(s, gid);
+    if (!v || strcmp(v, "1") || !ms || !ms->t201_tag || !has_pid(ms, c->pid) || c->pid == ms->owner || c->pid == ms->host) return 0;
+    nex_log(s, 1, "tourney match: 109/%u from pid %llu, not gathering %u's owner: taken, not kept (SSBU_T201_SHARED_BUFFER=1)", method,
+            (unsigned long long)c->pid, gid);
+    return 1;
+}
+#define SHARED_GID(var, method) \
+    uint32_t gid_ = ni_u32(in); \
+    if (in->err) return NEX_EINVAL; \
+    NexSession *var; \
+    uint32_t e_ = managed(s, c, gid_, &var); \
+    if (e_ == NEX_RV_PERMISSION_DENIED && shared_member(s, c, gid_, method)) { in->p = in->end; return 0; } \
+    if (e_) return e_;
 
-static uint32_t mm_close(NexServer *s, NexConn *c, NexIn *in, NexOut *out) { (void)out; MANAGED_GID(ms) ms->open = 0; changed(s, ms); return 0; }
+static uint32_t mm_close(NexServer *s, NexConn *c, NexIn *in, NexOut *out) { (void)out; SHARED_GID(ms, 1) ms->open = 0; changed(s, ms); return 0; }
 static uint32_t mm_open(NexServer *s, NexConn *c, NexIn *in, NexOut *out) { (void)out; MANAGED_GID(ms) ms->open = 1; changed(s, ms); return 0; }
 static uint32_t mm_modify_attribute(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
     (void)out;
@@ -502,7 +557,7 @@ static uint32_t mm_modify_attribute(NexServer *s, NexConn *c, NexIn *in, NexOut 
 }
 static uint32_t mm_update_app_buffer(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
     (void)out;
-    MANAGED_GID(ms)
+    SHARED_GID(ms, 11)
     size_t n;
     const uint8_t *b = ni_buf(in, &n);
     if (in->err) return NEX_EINVAL;

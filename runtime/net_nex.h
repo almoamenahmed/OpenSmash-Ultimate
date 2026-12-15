@@ -66,6 +66,9 @@ typedef struct NexSession {
     char arena_id[8];                   /* (Battle Arenas) its arena ID, "" until asked for */
     int utc_known;                      /* (a search result) utc_min is its owner's clock offset */
     int utc_min;                        /* minutes east of UTC on its owner's PC: a rough distance for Quickplay */
+    uint64_t t201_tag;                  /* (Tourney, protocol 201) the bracket match it is for, 0: none - only the two
+                                           players of that match meet in it (nex_t201_tag); a store whose gatherings
+                                           live elsewhere must carry it with the rest */
 } NexSession;
 
 /* This PC's clock offset from UTC in minutes (SSBU_QP_UTC_MIN overrides it, for tests). Quickplay prefers gatherings

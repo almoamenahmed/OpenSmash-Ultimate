@@ -490,6 +490,7 @@ static void conn_free(NexConn *c) {
     free(c);
 }
 static void server_closed(NexServer *s, NexConn *c, const char *why);
+static void account_put(NexServer *s, uint64_t pid, uint64_t account);
 static void conn_close(NexServer *s, NexConn *c, const char *why) {
     int k = c->secure;
     for (int i = 0; i < s->nconns[k]; i++) {
@@ -558,6 +559,26 @@ void nex_server_remote_call(NexServer *s, uint64_t pid, uint32_t protocol, uint3
 
 /* ---- the RMC of one connection ---------------------------------------------------------------------- */
 static NexHandler core_handler(uint32_t protocol, uint32_t method);
+/* SSBU_NEX_LOG_FULL=1: the whole parameters (to 2 KB) of the calls a real-player Tourney turns on - 109/40 (its 6
+ * attributes and criteria: does the game put the match key there?), 109/11, 109/1 and every 201 - where the usual
+ * line stops at 64 bytes (2026-12-15: every 109/40 logged so far was cut after its first 64 of 776 bytes). In lines
+ * of 384 bytes: a log line holds 1 KB. */
+static int log_full(uint32_t protocol, uint32_t method) {
+    const char *v = getenv("SSBU_NEX_LOG_FULL");
+    if (!v || strcmp(v, "1")) return 0;
+    return protocol == 201 || (protocol == 109 && (method == 40 || method == 11 || method == 1));
+}
+static void log_body(NexServer *s, uint32_t protocol, uint32_t method, uint64_t pid, const uint8_t *d, size_t n) {
+    size_t total = n < 2048 ? n : 2048, parts = (total + 383) / 384;
+    for (size_t k = 0; k < parts; k++) {
+        char hex[2 * 384 + 1];
+        size_t at = k * 384, len = total - at < 384 ? total - at : 384;
+        for (size_t i = 0; i < len; i++) snprintf(hex + 2 * i, 3, "%02x", d[at + i]);
+        hex[2 * len] = 0;
+        nex_log(s, 1, "protocol %u method %u from pid %llu, whole (%zu B%s) %zu/%zu: %s", protocol, method, (unsigned long long)pid, n,
+                n > total ? ", the first 2048 shown" : "", k + 1, parts, hex);
+    }
+}
 static void server_message(NexServer *s, NexConn *c, const uint8_t *data, size_t n) {
     Rmc m;
     if (!rmc_decode(data, n, &m)) { nex_log(s, 1, "pid %llu: undecodable RMC message (%zu B)", (unsigned long long)c->pid, n); return; }
@@ -576,6 +597,7 @@ static void server_message(NexServer *s, NexConn *c, const uint8_t *data, size_t
         nex_log(s, 1, "DataStore method %u from pid %llu: %s", m.method, (unsigned long long)c->pid, m.n ? hex : "(nothing)");
     else if (fn && served && m.protocol != 115)   /* (SSBU_NET_LOG=2: every other call too) */
         nex_log(s, 2, "protocol %u method %u from pid %llu: %s", m.protocol, m.method, (unsigned long long)c->pid, m.n ? hex : "(nothing)");
+    if (fn && served && m.n > 64 && log_full(m.protocol, m.method)) log_body(s, m.protocol, m.method, c->pid, m.body, m.n);
     if (!fn || !served) {
         nex_log(s, 1, "%s protocol %u method %u from pid %llu: %s", fn ? "not served there:" : "UNHANDLED", m.protocol, m.method, (unsigned long long)c->pid, hex);
         rmc_error(&reply, m.protocol, m.call_id, NEX_CORE_NOT_IMPLEMENTED);
@@ -585,7 +607,12 @@ static void server_message(NexServer *s, NexConn *c, const uint8_t *data, size_t
         uint32_t err = fn(s, c, &in, &body);
         if (!err && body.n > MAX_RESPONSE) err = NEX_CORE_BUFFER_OVERFLOW;
         if (err) {
-            nex_log(s, 1, "protocol %u method %u from pid %llu: error %#x", m.protocol, m.method, (unsigned long long)c->pid, err);
+            /* (109: with the gid most of its methods start with - who is refused what in a tourney's gathering, e.g.
+             * PermissionDenied 0x800300d9 to the joiner's 109/11 or 109/1) */
+            if (m.protocol == 109 && m.n >= 4)
+                nex_log(s, 1, "protocol %u method %u from pid %llu: error %#x (gid %u, if the request starts with one)", m.protocol, m.method,
+                        (unsigned long long)c->pid, err, (uint32_t)m.body[0] | (uint32_t)m.body[1] << 8 | (uint32_t)m.body[2] << 16 | (uint32_t)m.body[3] << 24);
+            else nex_log(s, 1, "protocol %u method %u from pid %llu: error %#x", m.protocol, m.method, (unsigned long long)c->pid, err);
             rmc_error(&reply, m.protocol, m.call_id, err);
         } else rmc_response(&reply, m.protocol, m.call_id, m.method, body.p, body.n);
         no_free(&body);
@@ -785,6 +812,7 @@ static int connect_answer(NexServer *s, NexConn *c, const uint8_t *payload, size
     c->has_part = part != NULL;
     c->in_by_pid = 1;
     nex_log(s, 1, "pid %llu connected to the secure server", (unsigned long long)pid);
+    nex_t201_back(s, pid);
     no_u32(answer, 4);
     no_u32(answer, check + 1);
     return 1;
@@ -795,6 +823,7 @@ static void server_closed(NexServer *s, NexConn *c, const char *why) {
     c->in_by_pid = 0;
     nex_log(s, 1, "pid %llu left (%s)", (unsigned long long)c->pid, why);
     nex_match_gone(s, c);
+    nex_t201_gone(s, c);
 }
 
 static int is_lower_hex16(const char *t, size_t n) {
@@ -840,6 +869,9 @@ static uint32_t tg_validate_with_param(NexServer *s, NexConn *c, NexIn *in, NexO
     nsa[16] = 0;
     uint64_t pid = nex_pid_of(s->identity ? s->identity : nsa);
     c->pid = pid;
+    /* (the account key a tourney status gives each player: the NSA id, also when an EOS identity makes the pid -
+     * run b46baac4's key 0x161c7ac940c5d6eb is the token's, nex_pid_of of it its pid 1906908658. Never logged.) */
+    account_put(s, pid, strtoull(nsa, NULL, 16));
     NexOut ticket = {0};
     char hex[33];
     issue_ticket(s, pid, NEX_SERVER_PID, nex_datetime_now(s), &ticket, hex);
@@ -1346,22 +1378,103 @@ static uint32_t ds_95(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
 /* ---- the Tournament protocol (201, SSBU's own; its methods' forms aren't known yet): a probe ----
  * SSBU_T201=<n>: each call is logged with its parameters whole and answered with n zero bytes (0: an empty answer);
  * SSBU_T201_<method>=<hex>: that method answered with these bytes instead. Unset: not implemented, as ever.
- * SSBU_T201=auto: each answered in the form the game reads (SSBU_T201_JOIN=<n>: what 9, joining, answers). */
-/* What the server knows of the joined player, for the status it answers (SSBU_T201=auto): the game's listener for
- * notifications 201000-201999 (0x171f9d0) keeps param1 as the match id once (param2 0 the first time) and param2 as
- * the state; the status's D byte is the server's phase, and the game polls status (12) while D is below that state. */
-static struct { uint64_t pid, event; uint32_t match; int state; uint8_t elem[96]; size_t elen; } t201_me;
-static void t201_pushed(uint32_t type, uint64_t p1, uint64_t p2) {
+ * SSBU_T201=auto: each answered in the form the game reads (SSBU_T201_JOIN=<n>: what 9, joining, answers), one real
+ * player against made-up ones. SSBU_T201=bracket: the same engine for real players sharing this server (a private
+ * room's host serving it, SSBU_NEX_SERVE): one bracket for all who join an event, made-up players in the empty
+ * slots. (2026-12-15: the state was one player's file-static t201_me / t201_br - a second player's 9 wiped the
+ * first's bracket; it is now per tourney and per player, in NexServer.t201.) */
+#define T201_MAX 32                     /* slots: 8, 16 or 32, 1-on-1 */
+#define T201_KEYS 32                    /* match keys 1..31: a heap, 1 the final */
+#define T201_FAKE 100000u               /* a made-up player's pid: 100000 + its slot */
+enum { T201_FILLING, T201_RUNNING, T201_OVER };
+/* What the server knows of the last player who joined, for the probe's status (SSBU_T201_FLOW=probe, or a size the
+ * bracket does not do) and a caller in no tourney: the game's listener for notifications 201000-201999 (0x171f9d0)
+ * keeps param1 as the match id once (param2 0 the first time) and param2 as the state; the status's D byte is the
+ * server's phase, and the game polls status (12) while D is below that state. */
+typedef struct T201Me { uint64_t pid, event; uint32_t match; int state; uint8_t elem[96]; size_t elen; } T201Me;
+typedef struct { uint32_t type; uint64_t p1, p2, p3; } T201Push;
+typedef struct T201Probe { uint64_t pid, event; double next; T201Push item[64]; int n, at, on; } T201Probe;
+/* the bracket as one status shows it: every match's list, and the winners known */
+typedef struct T201View { uint32_t list[T201_KEYS][2]; int len[T201_KEYS]; uint32_t winner[T201_KEYS]; } T201View;
+typedef struct T201Match {
+    int decided;
+    int nrep; struct { uint32_t pid, winner; } rep[2];   /* (201/14 from its players, the winner as each saw it) */
+    double first_at;                                     /* (the first report's time: REPORT_WAIT) */
+    uint32_t present[2]; int npresent;                   /* (201/13: the match started for them) */
+} T201Match;
+typedef struct T201Player {
+    uint32_t pid;
+    uint64_t account; int has_account;   /* (the login's NSA id: the u64 the game finds itself by) */
+    uint32_t rating; uint16_t rd;        /* (the join's: echoed in its PlayerInfo - bracket only; auto as ever 1500/350) */
+    uint8_t elem[96]; size_t elen;       /* (the join's first player entry: fighter, colour, name) */
+    int slot, mine;                      /* (its seed, its current match's key) */
+    int C, D, view;                      /* (what its status shows: C, D and the snapshot of the bracket) */
+    int out, left, detached;             /* (out: lost, or the tourney over for it; left: 11 or gone past the grace
+                                            time - forfeits; detached: joined another tourney since) */
+    int lag, lag_view, lag_D;            /* (its next status the bracket as it stood: see t201_close_round) */
+    int post_polled;                     /* (its post-result status already had, its round still open: see t201_close_round) */
+    int push_state, repush; double push_at;
+    double gone_at;                      /* (its secure connection closed: forfeits GRACE s later unless it is back) */
+} T201Player;
+typedef struct T201Tourney {
+    struct T201Tourney *next;
+    uint32_t tid;                        /* (201/9's answer, every push's param1; the game echoes it in 11-14) */
+    uint32_t serial;                     /* (unique: auto tourneys all have tid 1; the gathering tag's high half) */
+    uint64_t event; char *part;          /* (who joins it: the same event and lobby part, as mm_auto's same_part) */
+    int is_auto, phase, size, rounds, round;
+    double fill_at, over_at;
+    T201Player p[T201_MAX]; int np;      /* (the real players, in join order) */
+    uint32_t slot[T201_MAX];             /* (the seeded bracket's pids by slot) */
+    T201View live; T201Match m[T201_KEYS];
+    T201View snap[6];                    /* (the bracket as each round began; [rounds]: after the final) */
+} T201Tourney;
+struct T201 { T201Tourney *list; uint32_t next_tid, next_serial; T201Me me; T201Probe probe; };
+static void t201_probe_start(NexServer *s, uint64_t pid, uint64_t event);
+
+static struct T201 *t201_of(NexServer *s) {
+    if (!s->t201) {
+        s->t201 = calloc(1, sizeof *s->t201);
+        if (!s->t201) abort();
+        s->t201->next_tid = 1;
+        s->t201->next_serial = 1;
+    }
+    return s->t201;
+}
+static void t201_pushed(T201Me *me, uint32_t type, uint64_t p1, uint64_t p2) {
     if (type < 201000 || type > 201999) return;
-    if (!t201_me.match && (uint32_t)p2) return;   /* (as the game: dropped) */
-    if (t201_me.match && t201_me.match != (uint32_t)p1) return;
-    t201_me.match = (uint32_t)p1;
-    t201_me.state = (uint8_t)p2;
+    if (!me->match && (uint32_t)p2) return;   /* (as the game: dropped) */
+    if (me->match && me->match != (uint32_t)p1) return;
+    me->match = (uint32_t)p1;
+    me->state = (uint8_t)p2;
 }
 static unsigned long t201_env(const char *name, unsigned long dflt) {
     const char *v = getenv(name);
     return v && *v ? strtoul(v, NULL, 0) : dflt;
 }
+static double t201_envf(const char *name, double dflt) {
+    const char *v = getenv(name);
+    return v && *v ? atof(v) : dflt;
+}
+static uint32_t le32(const uint8_t *b) { return (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24; }
+
+/* the account table (10/6) */
+static void account_put(NexServer *s, uint64_t pid, uint64_t account) {
+    for (int i = 0; i < s->naccts; i++) if (s->accts[i].pid == pid) { s->accts[i].account = account; return; }
+    if (s->naccts == s->capaccts) {
+        s->capaccts = s->capaccts ? s->capaccts * 2 : 16;
+        s->accts = realloc(s->accts, (size_t)s->capaccts * sizeof *s->accts);
+        if (!s->accts) abort();
+    }
+    s->accts[s->naccts].pid = pid;
+    s->accts[s->naccts].account = account;
+    s->naccts++;
+}
+uint64_t nex_account_of(NexServer *s, uint64_t pid, int *known) {
+    for (int i = 0; i < s->naccts; i++) if (s->accts[i].pid == pid) { if (known) *known = 1; return s->accts[i].account; }
+    if (known) *known = 0;
+    return 0;
+}
+
 /* The status (method 12's answer, read by 0x2b03a0; its use in the scene: 0x170a1a0, 0x16c5200):
  * Structure {u32 A, u32 B, u8 C, u8 D, u32 E, Map<u32, MatchInfo>, Map<u32, PlayerInfo>}, every structure with its header.
  *   C: 0, 2 or 3 (3 skips a check, 0x172bcc0); D: the phase (here the last state pushed);
@@ -1372,18 +1485,18 @@ static unsigned long t201_env(const char *name, unsigned long dflt) {
  * 16-64. SSBU_T201_PLAYERS (8), SSBU_T201_PER_MATCH (2), SSBU_T201_A/B/C/E (0), SSBU_T201_D (default: the state),
  * SSBU_T201_ACCOUNT (the player's own u64, the local
  * account's key: the game finds itself by it; default its pid), SSBU_T201_ROUND (every match's round, no history; default: round 0's
- * matches plus the player's own of rounds 1..D). The other players are made up: pids 100001 and on. */
-static const char *t201_status(NexOut *out) {
-    static char how[160];
+ * matches plus the player's own of rounds 1..D). The other players are made up: pids 100001 and on. (The probe's
+ * status, SSBU_T201_FLOW=probe; the bracket's is t201_bracket_status.) */
+static const char *t201_status(const T201Me *me, NexOut *out, char *how, size_t hn) {
     unsigned long players = t201_env("SSBU_T201_PLAYERS", 8), per = t201_env("SSBU_T201_PER_MATCH", 2);
     if (players < 2 || players > 64) players = 8;
     if (per != 2 && per != 4) per = 2;
     if (players % per) players -= players % per;
     uint32_t pids[64];
-    pids[0] = (uint32_t)t201_me.pid;
-    for (unsigned long i = 1; i < players; i++) pids[i] = 100000 + (uint32_t)i;
-    uint32_t match = t201_me.match ? t201_me.match : 1;
-    int d = t201_me.state >= 0 && t201_me.state < 0xff ? t201_me.state : 0;
+    pids[0] = (uint32_t)me->pid;
+    for (unsigned long i = 1; i < players; i++) pids[i] = T201_FAKE + (uint32_t)i;
+    uint32_t match = me->match ? me->match : 1;
+    int d = me->state >= 0 && me->state < 0xff ? me->state : 0;
     const char *dv = getenv("SSBU_T201_D");
     if (dv && *dv) d = (int)strtoul(dv, NULL, 0);
     size_t at = no_struct_begin(out, 0);
@@ -1429,130 +1542,96 @@ static const char *t201_status(NexOut *out) {
         no_u32(out, pids[i]);
         no_u64(out, acc && *acc && !i ? strtoull(acc, NULL, 0) : pids[i]);
         no_u32(out, 1500); no_u16(out, 350); no_u8(out, 0); no_u8(out, 0); no_u8(out, 0);
-        if (t201_me.elen) { no_u32(out, 1); no_put(out, t201_me.elem, t201_me.elen); }   /* (the join's own entry, for all) */
+        if (me->elen) { no_u32(out, 1); no_put(out, me->elem, me->elen); }   /* (the join's own entry, for all) */
         else no_u32(out, 0);
         no_struct_end(out, pi);
     }
     no_struct_end(out, at);
-    snprintf(how, sizeof how, "a status: phase D %d, %lu players in %lu matches of %lu (own match %u), %lu later round(s)%s", d, players, matches, per, match,
+    snprintf(how, hn, "a status: phase D %d, %lu players in %lu matches of %lu (own match %u), %lu later round(s)%s", d, players, matches, per, match,
              later, acc && *acc ? "" : ", own account key unknown (SSBU_T201_ACCOUNT unset)");
     return how;
 }
-/* The bracket flow (SSBU_T201=auto with SSBU_T201_PER_MATCH 2 and 8, 16 or 32 players; SSBU_T201_FLOW=probe: the old
- * scripted pushes and status instead). The server runs a single-elimination bracket for the one real player, the other
- * players made up (each made-up match won by its first player), as the game's tourney scene reads it (0x16c3c00 idle,
- * 0x16c5200 poll, 0x16c83b0 after the battle):
+
+/* The bracket (SSBU_T201=auto or bracket, with SSBU_T201_PER_MATCH 2 and 8, 16 or 32 players; SSBU_T201_FLOW=probe:
+ * the old scripted pushes and status instead): single elimination, as the game's tourney scene reads it (0x16c3c00
+ * idle, 0x16c5200 poll, 0x16c83b0 after the battle):
  *   - the matches are a heap: key 1 the final, 2-3 the semi-finals, ..., the first round's at the bottom; every key in
  *     every status (the game keeps them in key order and takes the lowest as the final), a later round's list empty
- *     until it is known (the game copies a list only when it is longer), the player first in each of theirs;
- *   - one notification type 201000, param1 1 always, param2 the round in play, equal to the status's D: (1, 0) 5 s after
- *     the join, then one only when a round starts, 2 s after the result (method 14) of the round before. Never ahead:
- *     a state pushed early is kept and spoils the next poll;
- *   - method 14 {tourney id (param1), match key, b, u64}: b the winner's pid (b the player: won; SSBU_T201_RESULT=win|lose forces it). Lost,
- *     or won the final: C 3 ("over"), D the next round, pushed. */
-static struct { int on, rounds, players, cur, over, mine, push_state, repush; double push_at; uint32_t pid[32], list[32][2]; int len[32];
-                int lag, lag_cur, lag_mine; uint32_t lag_list[32][2]; int lag_len[32]; int lost_key; } t201_br;   /* (lag: see t201_bracket_result) */
-static int t201_round_of(int key) { int d = 0; while (key >> (d + 1)) d++; return t201_br.rounds - 1 - d; }
-static void t201_bracket_start(NexServer *s) {
-    memset(&t201_br, 0, sizeof t201_br);
+ *     until it is known (the game copies a list only when it is longer); a real player first against a made-up one
+ *     (every proven run had the player first: being second is untested);
+ *   - one notification type 201000, param1 the tourney id (1 under auto), param2 the round in play, equal to the
+ *     status's D: (tid, 0) once the bracket starts, then one only when a round closes - every match in it decided.
+ *     Never ahead: a state pushed early is kept and spoils the next poll;
+ *   - method 14 {tourney id (param1), match key, winner pid, u64}: a match against a made-up player is decided by the
+ *     real one's report (SSBU_T201_RESULT=win|lose forces it); between two real ones both reports must agree, else
+ *     SSBU_T201_DISPUTE decides. Lost, or the final played: C 3 ("over"), D the next round, pushed.
+ * auto: one real player in slot 0 and 7 (15, 31) made up, started at the join, (1, 0) SSBU_T201_START_SECONDS (3)
+ * later - byte for byte the single-player flow of runs b46baac4 (win) and 60cbec7a (lose).
+ * bracket: everyone who joins the same event (and lobby part) in one bracket of SSBU_T201_PLAYERS (8) slots; it starts
+ * full, or SSBU_T201_FILL_SECONDS (30; 0: never) after the first join with made-up players in the empty slots, seeded by
+ * SSBU_T201_SEED: order|together (the real players in join order in the first slots: they meet early), apart (spread:
+ * they meet as late as can be). */
+static int t201_round_of(const T201Tourney *t, int key) { int d = 0; while (key >> (d + 1)) d++; return t->rounds - 1 - d; }
+static int t201_lo(const T201Tourney *t, int r) { return 1 << (t->rounds - 1 - r); }   /* (round r's keys: lo .. 2 lo - 1) */
+static T201Player *t201_player(T201Tourney *t, uint32_t pid) {   /* (a real player of t, even one gone elsewhere) */
+    for (int i = 0; i < t->np; i++) if (t->p[i].pid == pid) return &t->p[i];
+    return NULL;
+}
+static T201Player *t201_find(NexServer *s, uint64_t pid, T201Tourney **tt) {   /* (pid's tourney: one at most) */
+    if (!s->t201) return NULL;
+    for (T201Tourney *t = s->t201->list; t; t = t->next)
+        for (int i = 0; i < t->np; i++)
+            if (t->p[i].pid == (uint32_t)pid && !t->p[i].detached) { if (tt) *tt = t; return &t->p[i]; }
+    return NULL;
+}
+static int t201_bracket_ok(NexServer *s, int log) {
     const char *f = getenv("SSBU_T201_FLOW");
     unsigned long players = t201_env("SSBU_T201_PLAYERS", 8), per = t201_env("SSBU_T201_PER_MATCH", 2);
     if ((f && !strcmp(f, "probe")) || per != 2 || (players != 8 && players != 16 && players != 32)) {
-        nex_log(s, 1, "201 bracket: off (%s): the scripted pushes (SSBU_T201_NOTIFY) and status instead",
-                f && !strcmp(f, "probe") ? "SSBU_T201_FLOW=probe" : "only 1-on-1 with 8, 16 or 32 players");
-        return;
+        if (log)
+            nex_log(s, 1, "201 bracket: off (%s): the scripted pushes (SSBU_T201_NOTIFY) and status instead",
+                    f && !strcmp(f, "probe") ? "SSBU_T201_FLOW=probe" : "only 1-on-1 with 8, 16 or 32 players");
+        return 0;
     }
-    t201_br.on = 1; t201_br.players = (int)players;
-    while ((1 << t201_br.rounds) < t201_br.players) t201_br.rounds++;
-    t201_br.pid[0] = (uint32_t)t201_me.pid;
-    for (int i = 1; i < t201_br.players; i++) t201_br.pid[i] = 100000 + (uint32_t)i;
-    int leaf = 1 << (t201_br.rounds - 1);
-    for (int m = 0; m < t201_br.players / 2; m++) {
-        t201_br.list[leaf + m][0] = t201_br.pid[2 * m]; t201_br.list[leaf + m][1] = t201_br.pid[2 * m + 1]; t201_br.len[leaf + m] = 2;
-    }
-    t201_br.mine = leaf;
-    unsigned long start = t201_env("SSBU_T201_START_SECONDS", 3);   /* (the waiting room's time before the bracket: was 5) */
-    t201_br.push_state = 0; t201_br.push_at = s->now + (double)start;
-    nex_log(s, 1, "201 bracket: %d players, %d rounds; the player in match %d; (1, 0) in %lu s", t201_br.players, t201_br.rounds, leaf, start);
+    return 1;
 }
-static uint32_t t201_winner(int key) {   /* (a decided match's winner: the player along their path, else its first) */
-    if (key && key == t201_br.lost_key)   /* (the match the player lost: the other one) */
-        for (int i = 0; i < t201_br.len[key]; i++) if (t201_br.list[key][i] != (uint32_t)t201_me.pid) return t201_br.list[key][i];
-    for (int i = 0; i < t201_br.len[key]; i++) if (t201_br.list[key][i] == (uint32_t)t201_me.pid) return t201_br.list[key][i];
-    return t201_br.len[key] ? t201_br.list[key][0] : 0;
-}
-static void t201_bracket_result(NexServer *s, const uint8_t *b, size_t n) {
-    if (!t201_br.on || t201_br.over || n < 25) return;
-    /* ({u32 the tourney id pushed (param1), u32 the match's key, u32 the winner, u64}: run V sent 1, 4, the player's pid) */
-    uint32_t tid = (uint32_t)b[5] | (uint32_t)b[6] << 8 | (uint32_t)b[7] << 16 | (uint32_t)b[8] << 24;
-    uint32_t match = (uint32_t)b[9] | (uint32_t)b[10] << 8 | (uint32_t)b[11] << 16 | (uint32_t)b[12] << 24;
-    uint32_t win = (uint32_t)b[13] | (uint32_t)b[14] << 8 | (uint32_t)b[15] << 16 | (uint32_t)b[16] << 24;
-    if ((int)match != t201_br.mine) { nex_log(s, 1, "201 bracket: a result for match %u (tourney %u), not the player's (%d): ignored", match, tid, t201_br.mine); return; }
-    const char *force = getenv("SSBU_T201_RESULT");
-    int won = force && !strcmp(force, "win") ? 1 : force && !strcmp(force, "lose") ? 0 : win == (uint32_t)t201_me.pid;
-    int r = t201_round_of(t201_br.mine);
-    unsigned long end_after = t201_env("SSBU_T201_END_AFTER", 0);   /* (a test: the tourney over after this many rounds played, won or not) */
-    /* The order after a result (the default; SSBU_T201_PUSHFIRST=1: the push first, as before). The game's tourney manager
-     * (main+0x16c3c00, idle) moves on when the round its status gave (M+0x549) is below the round the last 201000 push
-     * gave (stored at the component's +0x13c), and pushes its poll state then; its post-battle poll (state 11, the status
-     * handler main+0x16c5200) takes a status whose round equals the pushed one as "nothing new". Runs U-AF: the push
-     * (1, r+1) 2 s after the result, then the post-battle status D r+1: equal, the manager idle, the tourney sequence
-     * never told, a blank scene for good. So now: the first status after a result is the bracket as it stood (D r, the
-     * player's match r), and the push (1, r+1) goes 1.5 s after it - the same order as round 0 (status D 0 from the
-     * push (1, 0) on a manager at D 255). */
-    int pushfirst = getenv("SSBU_T201_PUSHFIRST") && !strcmp(getenv("SSBU_T201_PUSHFIRST"), "1");
-    if (!pushfirst && won) {
-        t201_br.lag = 1; t201_br.lag_cur = t201_br.cur; t201_br.lag_mine = t201_br.mine;
-        memcpy(t201_br.lag_list, t201_br.list, sizeof t201_br.list); memcpy(t201_br.lag_len, t201_br.len, sizeof t201_br.len);
-    }
-    if (!won || t201_br.mine == 1 || (end_after && (unsigned long)r + 1 >= end_after)) {
-        t201_br.over = 1; t201_br.cur = r + 1;
-        if (!won) t201_br.lost_key = t201_br.mine;
-        if (t201_br.mine > 1) {   /* (round r+1 as it then stands: the game finds round r's winners in it) */
-            int lo = 1 << (t201_br.rounds - 2 - r), hi = lo << 1;
-            for (int k = lo; k < hi; k++) {
-                t201_br.list[k][0] = t201_winner(2 * k); t201_br.list[k][1] = t201_winner(2 * k + 1); t201_br.len[k] = 2;
-            }
+/* The slots' pids, seeded from the roster (the start and a status asked for while filling: the same bracket) */
+static void t201_seed(const T201Tourney *t, uint32_t *slot) {
+    for (int i = 0; i < t->size; i++) slot[i] = 0;
+    const char *how = getenv("SSBU_T201_SEED");
+    int apart = !t->is_auto && how && !strcmp(how, "apart");
+    int bits = 0;
+    while ((1 << bits) < t->size) bits++;
+    for (int i = 0; i < t->np && i < t->size; i++) {
+        int at = i;
+        if (apart) {   /* (bit-reversed: 0, 4, 2, 6, 1, ... of 8 - the first two meet in the final, four in the semis) */
+            at = 0;
+            for (int b = 0; b < bits; b++) if (i >> b & 1) at |= 1 << (bits - 1 - b);
         }
-        nex_log(s, 1, "201 bracket: round %d %s (winner pid %u%s): the tourney is over; status C 3, D %d", r, !won ? "lost" : t201_br.mine == 1 ? "won, the final" : "won (SSBU_T201_END_AFTER: ended here)",
-                win, force && *force ? ", SSBU_T201_RESULT" : "", t201_br.cur);
-    } else {
-        t201_br.list[t201_br.mine][0] = (uint32_t)t201_me.pid;   /* (the made-up matches of round r: decided as they stand) */
-        int lo = 1 << (t201_br.rounds - 2 - r), hi = lo << 1;    /* (round r+1's keys) */
-        for (int k = lo; k < hi; k++) {
-            uint32_t a = t201_winner(2 * k), c = t201_winner(2 * k + 1);
-            if (c == (uint32_t)t201_me.pid) { uint32_t t = a; a = c; c = t; }
-            t201_br.list[k][0] = a; t201_br.list[k][1] = c; t201_br.len[k] = 2;
-        }
-        t201_br.mine >>= 1; t201_br.cur = r + 1;
-        nex_log(s, 1, "201 bracket: round %d won (winner pid %u%s): round %d, match %d against pid %u", r, win,
-                force && *force ? ", SSBU_T201_RESULT" : "", t201_br.cur, t201_br.mine, t201_br.list[t201_br.mine][1]);
+        slot[at] = t->p[i].pid;
     }
-    if (t201_br.lag && !t201_br.over) {   /* (the push after the next status: t201_answer) */
-        t201_br.push_at = 0; t201_br.repush = 0;
-        nex_log(s, 1, "201 bracket: the next status gives the bracket as it stood (D %d); the push (1, %d) follows it (SSBU_T201_PUSHFIRST=1: before it)", t201_br.lag_cur, t201_br.cur);
-        return;
-    }
-    t201_br.lag = 0;
-    t201_br.push_state = t201_br.cur; t201_br.push_at = s->now + 2;
-    t201_br.repush = 1;   /* (and once more after the next status: see t201_answer) */
+    for (int i = 0; i < t->size; i++) if (!slot[i]) slot[i] = T201_FAKE + (uint32_t)i;
 }
-static void t201_bracket_tick(NexServer *s) {
-    if (!t201_br.on || t201_br.push_at <= 0 || s->now < t201_br.push_at) return;
-    t201_br.push_at = 0;
-    uint64_t pid = t201_me.pid;
-    nex_notify(s, &pid, 1, 201000, pid, 1, (uint64_t)t201_br.push_state, "", 0);
-    t201_pushed(201000, 1, (uint64_t)t201_br.push_state);
-    nex_log(s, 1, "201 bracket: notification 201000 (1, %d) sent", t201_br.push_state);
+static void t201_pair(T201Tourney *t, T201View *v, int key, uint32_t a, uint32_t b) {
+    if (!t201_player(t, a) && t201_player(t, b)) { uint32_t x = a; a = b; b = x; }   /* (a real player first against a made-up one) */
+    v->list[key][0] = a; v->list[key][1] = b; v->len[key] = 2;
 }
-static const char *t201_bracket_status(NexOut *out) {
-    static char how[160];
-    int keys = (1 << t201_br.rounds) - 1;
+static void t201_round0(T201Tourney *t, T201View *v, const uint32_t *slot) {
+    memset(v, 0, sizeof *v);
+    int leaf = t201_lo(t, 0);
+    for (int m = 0; m < t->size / 2; m++) t201_pair(t, v, leaf + m, slot[2 * m], slot[2 * m + 1]);
+}
+static void t201_push_at(T201Player *p, int state, double at, int repush) { p->push_state = state; p->push_at = at; p->repush = repush; }
+
+/* The status for one player: the shared bracket as a snapshot (v), its own C and D */
+static const char *t201_bracket_status(NexServer *s, T201Tourney *t, T201Player *me, const T201View *v, int C, int D, NexOut *out, char *how, size_t hn) {
+    int keys = (1 << t->rounds) - 1;
+    int test = t->is_auto;   /* (the test knobs A, B, E, DONE, OPEN, ACCOUNT: auto only) */
     size_t at = no_struct_begin(out, 0);
-    no_u32(out, (uint32_t)t201_env("SSBU_T201_A", 0)); no_u32(out, (uint32_t)t201_env("SSBU_T201_B", 0));
+    no_u32(out, test ? (uint32_t)t201_env("SSBU_T201_A", 0) : 0); no_u32(out, test ? (uint32_t)t201_env("SSBU_T201_B", 0) : 0);
     /* E: the final's winner once decided (the game takes the final's winner from here: main+0x239acc0) */
-    no_u8(out, t201_br.over ? 3 : 0); no_u8(out, (uint32_t)t201_br.cur);
-    no_u32(out, t201_round_of(1) < t201_br.cur ? t201_winner(1) : (uint32_t)t201_env("SSBU_T201_E", 0));
+    no_u8(out, (uint32_t)C); no_u8(out, (uint32_t)D);
+    no_u32(out, t201_round_of(t, 1) < D ? v->winner[1] : test ? (uint32_t)t201_env("SSBU_T201_E", 0) : 0);
     no_u32(out, (uint32_t)keys);
     for (int k = 1; k <= keys; k++) {
         no_u32(out, (uint32_t)k);
@@ -1564,40 +1643,460 @@ static const char *t201_bracket_status(NexOut *out) {
          * waits for the player's match to be decided: its record's state 5, and its winner found in the list of the
          * match its second field names. Runs AH and AI sent 5 in the stage byte: the record's state stayed 0, a blank
          * scene for good. */
-        int decided = t201_round_of(k) < t201_br.cur && t201_br.len[k] == 2 && (k == 1 || t201_br.len[k >> 1] == 2);
-        no_u32(out, (uint32_t)k); no_u32(out, (uint32_t)(k >> 1)); no_u8(out, (uint32_t)t201_round_of(k));
+        int decided = t201_round_of(t, k) < D && v->len[k] == 2 && (k == 1 || v->len[k >> 1] == 2);
+        no_u32(out, (uint32_t)k); no_u32(out, (uint32_t)(k >> 1)); no_u8(out, (uint32_t)t201_round_of(t, k));
         no_u8(out, 0xff); no_u8(out, 0);
-        no_u32(out, (uint32_t)t201_br.len[k]);
-        for (int i = 0; i < t201_br.len[k]; i++) no_u32(out, t201_br.list[k][i]);
-        no_u8(out, decided ? (uint32_t)t201_env("SSBU_T201_DONE", 5) : (uint32_t)t201_env("SSBU_T201_OPEN", 0)); no_u64(out, 0);
+        no_u32(out, (uint32_t)v->len[k]);
+        for (int i = 0; i < v->len[k]; i++) no_u32(out, v->list[k][i]);
+        no_u8(out, decided ? (test ? (uint32_t)t201_env("SSBU_T201_DONE", 5) : 5) : (test ? (uint32_t)t201_env("SSBU_T201_OPEN", 0) : 0)); no_u64(out, 0);
         no_struct_end(out, mi);
     }
-    const char *acc = getenv("SSBU_T201_ACCOUNT");
-    no_u32(out, (uint32_t)t201_br.players);
-    for (int i = 0; i < t201_br.players; i++) {
-        no_u32(out, t201_br.pid[i]);
+    /* PlayerInfo: each real player's own account key - the game finds itself by it (0x172bcc0 compares the selected
+     * user's u64 at +0x28, its NSA id) - and its own join entry. auto: SSBU_T201_ACCOUNT for the player when set (the
+     * probe hook puts the local account's key there, hle_online_elite.c), else its login's; bracket: always the login's
+     * (2026-12-15: in a shared bracket that variable holds the host's key, and slot 0 may be another player). A made-up
+     * player: its pid, and the first real player's entry. */
+    const char *acc = test ? getenv("SSBU_T201_ACCOUNT") : NULL;
+    const T201Player *first = t->np ? &t->p[0] : NULL;
+    int unknown = 0;
+    no_u32(out, (uint32_t)t->size);
+    for (int i = 0; i < t->size; i++) {
+        uint32_t pid = t->slot[i];
+        const T201Player *pl = t201_player(t, pid);
+        uint64_t account = pid;
+        if (pl && acc && *acc && i == 0) account = strtoull(acc, NULL, 0);
+        else if (pl && pl->has_account) account = pl->account;
+        else if (pl) unknown++;
+        no_u32(out, pid);
         size_t pi = no_struct_begin(out, 0);
-        no_u32(out, t201_br.pid[i]);
-        no_u64(out, acc && *acc && !i ? strtoull(acc, NULL, 0) : t201_br.pid[i]);
-        no_u32(out, 1500); no_u16(out, 350); no_u8(out, 0); no_u8(out, 0); no_u8(out, 0);
-        if (t201_me.elen) { no_u32(out, 1); no_put(out, t201_me.elem, t201_me.elen); }
+        no_u32(out, pid);
+        no_u64(out, account);
+        no_u32(out, pl && !test ? pl->rating : 1500); no_u16(out, pl && !test ? pl->rd : 350);
+        no_u8(out, 0); no_u8(out, 0); no_u8(out, 0);
+        const T201Player *e = pl && pl->elen ? pl : first;
+        if (e && e->elen) { no_u32(out, 1); no_put(out, e->elem, e->elen); }
         else no_u32(out, 0);
         no_struct_end(out, pi);
     }
     no_struct_end(out, at);
-    snprintf(how, sizeof how, "a bracket status: C %d, D %d, the player's match %d (round %d) %u v %u%s", t201_br.over ? 3 : 0, t201_br.cur,
-             t201_br.mine, t201_round_of(t201_br.mine), t201_br.list[t201_br.mine][0], t201_br.list[t201_br.mine][1],
-             acc && *acc ? "" : ", own account key unknown (SSBU_T201_ACCOUNT unset)");
+    int mine = 0;   /* (for the log: its match in round D, else its last) */
+    for (int k = keys; k >= 1; k--)
+        for (int i = 0; i < v->len[k]; i++)
+            if (v->list[k][i] == me->pid && (!mine || t201_round_of(t, k) <= D)) mine = k;
+    snprintf(how, hn, "a bracket status (tourney %u): C %d, D %d, view %d, the player's match %d (round %d) %u v %u%s", t->tid, C, D,
+             (int)(v - t->snap), mine, mine ? t201_round_of(t, mine) : -1, mine ? v->list[mine][0] : 0, mine ? v->list[mine][1] : 0,
+             unknown ? ", a real player's account key unknown (no login seen, SSBU_T201_ACCOUNT unset): its pid instead" : "");
+    (void)s;
     return how;
 }
+
+static void t201_decide(NexServer *s, T201Tourney *t, int key, uint32_t winner, const char *why) {
+    T201Match *m = &t->m[key];
+    if (m->decided) return;
+    m->decided = 1;
+    t->live.winner[key] = winner;
+    if (t201_player(t, t->live.list[key][0]) || t201_player(t, t->live.list[key][1]))
+        nex_log(s, 1, "201 tourney %u: match %d decided (%s): %u v %u, winner %u", t->tid, key, why, t->live.list[key][0], t->live.list[key][1], winner);
+}
+static int t201_gone_player(const T201Player *p) { return p && (p->left || p->detached); }
+/* A round's matches decided at once: made up against made up (the first wins); with forfeits, also a real player's
+ * gone one (11, or gone). t201_close_round settles the new round's made-up matches only: a forfeit decided in the
+ * same call would close that round too, and a survivor would go from the push (tid, r) to round r+2's without ever
+ * being sent (tid, r+1) - a sequence never run (review of step 2, 2026-12-15). nex_t201_tick runs the forfeits once
+ * every survivor has had its push (t201_forfeits_due). */
+static void t201_settle_some(NexServer *s, T201Tourney *t, int r, int forfeits) {
+    int lo = t201_lo(t, r);
+    for (int k = lo; k < 2 * lo; k++) {
+        if (t->m[k].decided || t->live.len[k] != 2) continue;
+        uint32_t a = t->live.list[k][0], b = t->live.list[k][1];
+        T201Player *pa = t201_player(t, a), *pb = t201_player(t, b);
+        if (!pa && !pb) t201_decide(s, t, k, a, "made up");
+        else if (!forfeits) continue;
+        else if (t201_gone_player(pa) && t201_gone_player(pb)) {
+            const T201Match *m = &t->m[k];
+            t201_decide(s, t, k, m->nrep ? m->rep[0].winner : a, "forfeit, both");
+        } else if (t201_gone_player(pa)) t201_decide(s, t, k, b, "forfeit");
+        else if (t201_gone_player(pb)) t201_decide(s, t, k, a, "forfeit");
+    }
+}
+static void t201_settle(NexServer *s, T201Tourney *t, int r) { t201_settle_some(s, t, r, 1); }
+/* The open round's forfeits may be decided: none of its real players still waits for its push (tid, round) */
+static int t201_forfeits_due(const T201Tourney *t) {
+    for (int i = 0; i < t->np; i++) {
+        const T201Player *p = &t->p[i];
+        if (p->out || p->left || p->detached || !p->mine || t201_round_of(t, p->mine) != t->round) continue;
+        if (p->push_at > 0 || p->lag) return 0;
+    }
+    return 1;
+}
+/* Round r closed, every match in it decided: round r+1 filled from the winners, then each real player of round r
+ * told, as the two proven sequences (CRITIQUE C, 2026-12-15) - and nothing else:
+ *   (i) won, not the final (b46baac4): its next status is the bracket as it stood (D r), and the push (tid, r+1)
+ *       goes 1.5 s after that status. The game's tourney manager (main+0x16c3c00, idle) moves on when the round its
+ *       status gave (M+0x549) is below the round the last 201000 push gave (stored at the component's +0x13c), and
+ *       pushes its poll state then; its post-battle poll (state 11, the status handler main+0x16c5200) takes a status
+ *       whose round equals the pushed one as "nothing new". Runs U-AF: the push (1, r+1) 2 s after the result, then
+ *       the post-battle status D r+1: equal, the manager idle, the tourney sequence never told, a blank scene for good.
+ *       (SSBU_T201_PUSHFIRST=1: the push first, as before.) A round that closes late - a sibling match of real
+ *       players still playing - finds the winner has already had that stale status (post_polled): the push then goes
+ *       1.5 s after the close, as the game polls no more (review of step 2, 2026-12-15).
+ *   (ii) lost, or the final (won or lost) (60cbec7a; b46baac4's final): C 3 and D r+1 at once, the push (tid, r+1)
+ *       2 s later, and once more 1.5 s after the status that follows it. */
+static void t201_check_round(NexServer *s, T201Tourney *t);
+static void t201_close_round(NexServer *s, T201Tourney *t, int r) {
+    int pushfirst = getenv("SSBU_T201_PUSHFIRST") && !strcmp(getenv("SSBU_T201_PUSHFIRST"), "1");
+    unsigned long end_after = t->is_auto ? t201_env("SSBU_T201_END_AFTER", 0) : 0;   /* (a test: over after this many rounds played) */
+    if (r + 1 < t->rounds) {
+        int lo = t201_lo(t, r + 1);
+        for (int k = lo; k < 2 * lo; k++) t201_pair(t, &t->live, k, t->live.winner[2 * k], t->live.winner[2 * k + 1]);
+    }
+    t->round = r + 1;
+    if (r + 1 < t->rounds) t201_settle_some(s, t, r + 1, 0);
+    t->snap[r + 1] = t->live;
+    int alive = 0;
+    for (int i = 0; i < t->np; i++) {
+        T201Player *p = &t->p[i];
+        if (p->out || !p->mine || t201_round_of(t, p->mine) != r) continue;
+        int won = t->live.winner[p->mine] == p->pid, final = p->mine == 1, end = end_after && (unsigned long)r + 1 >= end_after;
+        if (!won || final || end || p->left || p->detached) {
+            p->out = 1; p->C = 3; p->D = r + 1; p->view = r + 1; p->lag = 0; p->post_polled = 0;
+            if (!p->left && !p->detached) t201_push_at(p, r + 1, s->now + 2, 1);
+            nex_log(s, 1, "201 tourney %u: round %d %s for pid %u: over; status C 3, D %d, then the push (%u, %d)", t->tid, r,
+                    p->left || p->detached ? "forfeited" : !won ? "lost" : final ? "won, the final" : "won (SSBU_T201_END_AFTER: ended here)",
+                    p->pid, r + 1, t->tid, r + 1);
+        } else {
+            int was = p->mine, polled = p->post_polled;
+            p->mine >>= 1; p->D = r + 1; p->view = r + 1; p->post_polled = 0;
+            if (pushfirst) { p->lag = 0; t201_push_at(p, r + 1, s->now + 2, 1); }
+            else if (polled) { p->lag = 0; t201_push_at(p, r + 1, s->now + 1.5, 1); }
+            else { p->lag = 1; p->lag_view = r; p->lag_D = r; t201_push_at(p, r + 1, 0, 0); }
+            nex_log(s, 1, "201 tourney %u: round %d won by pid %u (match %d): round %d, match %d %u v %u; %s", t->tid, r, p->pid, was, r + 1,
+                    p->mine, t->live.list[p->mine][0], t->live.list[p->mine][1],
+                    pushfirst ? "the push first (SSBU_T201_PUSHFIRST=1)"
+                    : polled ? "it had its post-battle status (D r) while the round was open: the push in 1.5 s, not on a poll that won't come"
+                    : "its next status gives the bracket as it stood, the push 1.5 s after it");
+        }
+    }
+    for (int i = 0; i < t->np; i++) if (!t->p[i].out && !t->p[i].left && !t->p[i].detached) alive++;
+    nex_log(s, 1, "201 tourney %u: round %d closed%s", t->tid, r, r + 1 >= t->rounds ? ": the tourney is over" : !alive ? ": no real player left in it, over" : "");
+    if (r + 1 >= t->rounds || !alive) { t->phase = T201_OVER; t->over_at = s->now; return; }
+    t201_check_round(s, t);
+}
+static void t201_check_round(NexServer *s, T201Tourney *t) {
+    if (t->phase != T201_RUNNING) return;
+    int lo = t201_lo(t, t->round);
+    for (int k = lo; k < 2 * lo; k++) if (!t->m[k].decided) return;
+    t201_close_round(s, t, t->round);
+}
+
+static void t201_start(NexServer *s, T201Tourney *t) {
+    t201_seed(t, t->slot);
+    for (int i = 0; i < t->size; i++) { T201Player *p = t201_player(t, t->slot[i]); if (p) p->slot = i; }
+    t201_round0(t, &t->live, t->slot);
+    memset(t->m, 0, sizeof t->m);
+    t->phase = T201_RUNNING; t->round = 0;
+    int leaf = t201_lo(t, 0);
+    double wait = t->is_auto ? (double)t201_env("SSBU_T201_START_SECONDS", 3) : 1;   /* (auto: the waiting room's time before the bracket: was 5) */
+    for (int i = 0; i < t->np; i++) {
+        T201Player *p = &t->p[i];
+        p->mine = leaf + p->slot / 2; p->C = 0; p->D = 0; p->view = 0; p->out = 0; p->lag = 0; p->post_polled = 0;
+        t201_push_at(p, 0, s->now + wait, 0);
+    }
+    t201_settle(s, t, 0);
+    t->snap[0] = t->live;
+    if (t->is_auto)
+        nex_log(s, 1, "201 bracket: %d players, %d rounds; the player in match %d; (1, 0) in %.0f s", t->size, t->rounds, t->np ? t->p[0].mine : 0, wait);
+    else {
+        char line[512];
+        size_t n = 0;
+        line[0] = 0;
+        for (int k = leaf; k < 2 * leaf && n < sizeof line - 64; k++)   /* (the round-0 matches with a real player) */
+            if (t201_player(t, t->live.list[k][0]) || t201_player(t, t->live.list[k][1]))
+                n += (size_t)snprintf(line + n, sizeof line - n, "%s match %d = %u v %u", n ? ";" : "", k, t->live.list[k][0], t->live.list[k][1]);
+        nex_log(s, 1, "201 tourney %u: started, %d slots, %d real (seed %s):%s; the rest made up; (%u, 0) in 1 s", t->tid, t->size, t->np,
+                getenv("SSBU_T201_SEED") && *getenv("SSBU_T201_SEED") ? getenv("SSBU_T201_SEED") : "order", line, t->tid);
+    }
+    for (int i = 0; i < t->np; i++)
+        if (!t->p[i].has_account && !t->is_auto)
+            nex_log(s, 1, "201 tourney %u: pid %u has no login account recorded: its PlayerInfo carries its pid, so the game will not find itself", t->tid, t->p[i].pid);
+    t201_check_round(s, t);
+}
+
+static void t201_free_tourney(struct T201 *g, T201Tourney *t) {
+    for (T201Tourney **pp = &g->list; *pp; pp = &(*pp)->next)
+        if (*pp == t) { *pp = t->next; break; }
+    free(t->part);
+    free(t);
+}
+static void t201_drop_filling(NexServer *s, T201Tourney *t, int i, const char *why) {
+    nex_log(s, 1, "201 tourney %u: pid %u out of the waiting room (%s)", t->tid, t->p[i].pid, why);
+    memmove(&t->p[i], &t->p[i + 1], (size_t)(t->np - i - 1) * sizeof t->p[0]);
+    t->np--;
+}
+/* p leaves its running tourney (11, gone past the grace time, or joined again): its undecided match goes to the other */
+static void t201_forfeit(NexServer *s, T201Tourney *t, T201Player *p, const char *why) {
+    if (p->left) return;
+    p->left = 1;
+    p->push_at = 0; p->repush = 0;
+    if (t->phase != T201_RUNNING || p->out) { nex_log(s, 1, "201 tourney %u: pid %u left (%s)", t->tid, p->pid, why); return; }
+    nex_log(s, 1, "201 tourney %u: pid %u left (%s) while in match %d: a forfeit%s", t->tid, p->pid, why, p->mine,
+            t201_forfeits_due(t) ? "" : " once the round's survivors have had their push");
+    if (!t201_forfeits_due(t)) return;   /* (nex_t201_tick decides it: see t201_settle_some) */
+    t201_settle(s, t, t->round);
+    t201_check_round(s, t);
+}
+static void t201_detach(NexServer *s, uint64_t pid) {   /* (joining again: out of every tourney it was in) */
+    struct T201 *g = t201_of(s);
+    for (T201Tourney *t = g->list, *nx; t; t = nx) {
+        nx = t->next;
+        for (int i = 0; i < t->np; i++) {
+            if (t->p[i].pid != (uint32_t)pid || t->p[i].detached) continue;
+            if (t->is_auto) { t201_free_tourney(g, t); break; }   /* (its own: started again, as ever) */
+            if (t->phase == T201_FILLING) { t201_drop_filling(s, t, i, "joined again"); break; }
+            t201_forfeit(s, t, &t->p[i], "joined again: a game can't be brought back mid-tourney");
+            t->p[i].detached = 1;
+            break;
+        }
+    }
+}
+
+/* 201/9: join. {u64 event, u32 rating (1500), u16 deviation (350), List<entry> (the local players: 1)}, the entry a
+ * structure at 23 {u8 fighter, u8 colour, u8, String name, 6 bytes} (run b46baac4 :1882) */
+static uint32_t t201_join(NexServer *s, NexConn *c, const uint8_t *b, size_t n, int is_auto, char *how, size_t hn) {
+    struct T201 *g = t201_of(s);
+    uint64_t event = 0;
+    if (n >= 13) for (int i = 7; i >= 0; i--) event = event << 8 | b[5 + i];
+    memset(&g->me, 0, sizeof g->me);
+    g->me.pid = c->pid; g->me.event = event; g->me.state = 0xff;
+    if (n >= 28) {
+        size_t len = 5 + ((size_t)b[24] | (size_t)b[25] << 8 | (size_t)b[26] << 16 | (size_t)b[27] << 24);
+        if (23 + len <= n && len <= sizeof g->me.elem) { memcpy(g->me.elem, b + 23, len); g->me.elen = len; }
+    }
+    if (!t201_bracket_ok(s, 1)) {
+        t201_detach(s, c->pid);
+        t201_probe_start(s, c->pid, event);
+        snprintf(how, hn, "u32 (SSBU_T201_JOIN, else 1): the probe");
+        return (uint32_t)t201_env("SSBU_T201_JOIN", 1);
+    }
+    memset(&g->probe, 0, sizeof g->probe);   /* (SSBU_T201_NOTIFY not used: the bracket pushes) */
+    const char *part = c->has_part ? c->part : NULL;
+    T201Tourney *t = NULL;
+    T201Player *p = is_auto ? NULL : t201_find(s, c->pid, &t);
+    if (p && t->phase == T201_FILLING) {
+        nex_log(s, 1, "201 tourney %u: pid %u joined again while filling: its entry updated", t->tid, p->pid);
+    } else {
+        t201_detach(s, c->pid);
+        t = NULL;
+        if (!is_auto)
+            for (T201Tourney *x = g->list; x; x = x->next)
+                if (!x->is_auto && x->phase == T201_FILLING && x->event == event && x->np < x->size &&
+                    ((!x->part && !part) || (x->part && part && !strcmp(x->part, part)))) { t = x; break; }
+        if (!t) {
+            t = calloc(1, sizeof *t);
+            if (!t) abort();
+            t->is_auto = is_auto;
+            t->tid = is_auto ? 1 : g->next_tid++;
+            t->serial = g->next_serial++;
+            t->event = event;
+            t->part = part ? nex_strdup(part) : NULL;
+            t->size = (int)t201_env("SSBU_T201_PLAYERS", 8);
+            while ((1 << t->rounds) < t->size) t->rounds++;
+            t->phase = T201_FILLING;
+            double fill = t201_envf("SSBU_T201_FILL_SECONDS", 30);
+            t->fill_at = !is_auto && fill > 0 ? s->now + fill : 0;
+            T201Tourney **pp = &g->list;   /* (in creation order) */
+            while (*pp) pp = &(*pp)->next;
+            *pp = t;
+            if (!is_auto) nex_log(s, 1, "201 tourney %u: opened for event %llu, %d slots; %s", t->tid, (unsigned long long)event, t->size,
+                                  fill > 0 ? "made-up players fill the empty slots SSBU_T201_FILL_SECONDS after this first join" : "it starts once full (SSBU_T201_FILL_SECONDS=0)");
+        }
+        p = &t->p[t->np++];
+        memset(p, 0, sizeof *p);
+        p->pid = (uint32_t)c->pid;
+    }
+    p->account = nex_account_of(s, c->pid, &p->has_account);
+    p->rating = n >= 17 ? le32(b + 13) : 1500;
+    p->rd = n >= 19 ? (uint16_t)(b[17] | b[18] << 8) : 350;
+    memcpy(p->elem, g->me.elem, g->me.elen); p->elen = g->me.elen;
+    p->gone_at = 0;
+    if (!is_auto)
+        nex_log(s, 1, "201 tourney %u: join pid %u (%d of %d)%s", t->tid, p->pid, t->np, t->size, p->has_account ? "" : ", no login account recorded");
+    if (t->np >= t->size || is_auto) t201_start(s, t);
+    if (is_auto) {
+        snprintf(how, hn, "u32 (SSBU_T201_JOIN, else 1)");
+        return (uint32_t)t201_env("SSBU_T201_JOIN", 1);
+    }
+    snprintf(how, hn, "u32 %u: the tourney's id", t->tid);
+    return t->tid;
+}
+
+/* 201/14: {u32 tid, u32 match key, u32 the winner's pid, u64} (run V sent 1, 4, the player's pid) */
+static void t201_result(NexServer *s, NexConn *c, const uint8_t *b, size_t n) {
+    T201Tourney *t;
+    T201Player *p = n >= 25 ? t201_find(s, c->pid, &t) : NULL;
+    if (!p || t->phase != T201_RUNNING || p->out) return;
+    uint32_t tid = le32(b + 5), key = le32(b + 9), win = le32(b + 13);
+    if ((int)key != p->mine) { nex_log(s, 1, "201 bracket: a result for match %u (tourney %u), not the player's (%d): ignored", key, tid, p->mine); return; }
+    if (tid != t->tid) nex_log(s, 1, "201 tourney %u: pid %u reports for tourney %u: taken as its own", t->tid, p->pid, tid);
+    T201Match *m = &t->m[key];
+    if (m->decided) { nex_log(s, 1, "201 tourney %u: pid %u reports match %u (winner %u), already decided (%u)", t->tid, p->pid, key, win, t->live.winner[key]); return; }
+    uint32_t other = t->live.list[key][0] == p->pid ? t->live.list[key][1] : t->live.list[key][0];
+    int won = win == p->pid;
+    T201Player *op = t201_player(t, other);
+    if (!op) {   /* (against a made-up player: its own report decides) */
+        const char *force = getenv("SSBU_T201_RESULT");
+        if (force && !strcmp(force, "win")) won = 1;
+        else if (force && !strcmp(force, "lose")) won = 0;
+        t201_decide(s, t, (int)key, won ? p->pid : other, force && *force ? "report, SSBU_T201_RESULT" : "report");
+        t201_check_round(s, t);
+        return;
+    }
+    /* (between two real players: both must agree; each sees the winner as itself or the other) */
+    uint32_t says = won ? p->pid : other;
+    int i = 0;
+    while (i < m->nrep && m->rep[i].pid != p->pid) i++;
+    if (i == m->nrep) { if (m->nrep == 2) return; m->nrep++; }
+    m->rep[i].pid = p->pid; m->rep[i].winner = says;
+    if (m->nrep == 1) {
+        m->first_at = s->now;
+        nex_log(s, 1, "201 tourney %u: match %u: pid %u reports winner %u; waiting for pid %u's report (SSBU_T201_REPORT_WAIT)", t->tid, key, p->pid, says, other);
+        return;
+    }
+    if (m->rep[0].winner == m->rep[1].winner) t201_decide(s, t, (int)key, says, "both reports agree");
+    else {
+        const char *pol = getenv("SSBU_T201_DISPUTE");
+        int present = !pol || !*pol || !strcmp(pol, "present");
+        uint32_t w = m->rep[0].winner;
+        const char *by = "the first report";
+        if (present && m->npresent == 1) { w = m->present[0]; by = "the only one present (201/13)"; }
+        /* (each naming itself: the two games played alone - their stations never connected; run 60cbec7a's game
+         * that played alone reported itself the winner) */
+        nex_log(s, 1, "201 DISPUTE: tourney %u match %u: pid %u says %u, pid %u says %u%s -> %u (%s)", t->tid, key, m->rep[0].pid, m->rep[0].winner,
+                m->rep[1].pid, m->rep[1].winner, m->rep[0].winner == m->rep[0].pid && m->rep[1].winner == m->rep[1].pid ? " (each itself: they played alone)" : "", w, by);
+        t201_decide(s, t, (int)key, w, "dispute");
+    }
+    t201_check_round(s, t);
+}
+/* 201/13: {u32 tid, u32 match key}: the match started for this player (sent once its gathering is up) */
+static void t201_present(NexServer *s, NexConn *c, const uint8_t *b, size_t n) {
+    T201Tourney *t;
+    T201Player *p = n >= 13 ? t201_find(s, c->pid, &t) : NULL;
+    if (!p || t->phase != T201_RUNNING || p->out) return;
+    uint32_t key = le32(b + 9);
+    if ((int)key != p->mine) { nex_log(s, 1, "201 tourney %u: pid %u starts match %u, not its own (%d)", t->tid, p->pid, key, p->mine); return; }
+    T201Match *m = &t->m[key];
+    for (int i = 0; i < m->npresent; i++) if (m->present[i] == p->pid) return;
+    if (m->npresent < 2) m->present[m->npresent++] = p->pid;
+    if (!t->is_auto) nex_log(s, 1, "201 tourney %u: pid %u present for match %u", t->tid, p->pid, key);
+}
+/* 201/11: {u32 tid}: leaving. The game sends it after its tourney is over (C 3: b46baac4 :5927, 60cbec7a :3326) -
+ * then nothing; while still in it, a forfeit. */
+static void t201_leave(NexServer *s, NexConn *c) {
+    T201Tourney *t;
+    T201Player *p = t201_find(s, c->pid, &t);
+    if (!p) return;
+    if (t->phase == T201_FILLING) {
+        for (int i = 0; i < t->np; i++) if (&t->p[i] == p) { t201_drop_filling(s, t, i, "201/11"); break; }
+        return;
+    }
+    if (p->out || t->phase == T201_OVER) { p->left = 1; return; }
+    t201_forfeit(s, t, p, "201/11");
+}
+
+void nex_t201_gone(NexServer *s, NexConn *c) {
+    T201Tourney *t;
+    T201Player *p = t201_find(s, c->pid, &t);
+    if (!p || p->left || (p->out && t->phase != T201_FILLING)) return;
+    p->gone_at = s->now;
+    nex_log(s, 1, "201 tourney %u: pid %u's connection closed: it forfeits in %.0f s unless it logs in again (SSBU_T201_GRACE)",
+            t->tid, p->pid, t201_envf("SSBU_T201_GRACE", 30));
+}
+void nex_t201_back(NexServer *s, uint64_t pid) {
+    T201Tourney *t;
+    T201Player *p = t201_find(s, pid, &t);
+    if (!p || !p->gone_at || p->left) return;
+    p->gone_at = 0;
+    nex_log(s, 1, "201 tourney %u: pid %u logged in again within the grace time", t->tid, p->pid);
+}
+int nex_t201_tag(NexServer *s, uint64_t pid, uint32_t game_mode, uint64_t *tag, uint32_t *tid, uint32_t *key) {
+    T201Tourney *t;
+    T201Player *p = t201_find(s, pid, &t);
+    /* (tagged while its round is open, even once its match is decided - an opponent's forfeit before its 109/40 or a
+     * retry: untagged, the game_mode-12 search would fall to Quickplay's and pair two such players of different
+     * matches in one gathering; review of step 2, 2026-12-15) */
+    if (!p || t->phase != T201_RUNNING || p->out || p->left || !p->mine || t201_round_of(t, p->mine) != t->round) return 0;
+    if (game_mode != 12)   /* (every tourney 109/40 logged so far: game_mode 12; routed by the bracket anyway) */
+        nex_log(s, 1, "201 tourney %u: pid %u searches with game mode %u, not 12: taken as its match all the same", t->tid, p->pid, game_mode);
+    *tag = (uint64_t)t->serial << 32 | (uint32_t)p->mine;
+    if (tid) *tid = t->tid;
+    if (key) *key = (uint32_t)p->mine;
+    return 1;
+}
+void nex_t201_tick(NexServer *s) {
+    struct T201 *g = s->t201;
+    if (!g) return;
+    double wait = t201_envf("SSBU_T201_REPORT_WAIT", 4), grace = t201_envf("SSBU_T201_GRACE", 30);
+    for (T201Tourney *t = g->list, *nx; t; t = nx) {
+        nx = t->next;
+        if (t->phase == T201_FILLING) {
+            for (int i = 0; i < t->np;)
+                if (t->p[i].gone_at > 0 && s->now - t->p[i].gone_at >= grace) t201_drop_filling(s, t, i, "its connection closed");
+                else i++;
+            if (!t->np) { nex_log(s, 1, "201 tourney %u: nobody left in the waiting room: closed", t->tid); t201_free_tourney(g, t); continue; }
+            if (t->fill_at > 0 && s->now >= t->fill_at) t201_start(s, t);
+        }
+        if (t->phase == T201_RUNNING) {
+            for (int i = 0; i < t->np; i++) {
+                T201Player *p = &t->p[i];
+                if (p->gone_at > 0 && !p->left && s->now - p->gone_at >= grace) t201_forfeit(s, t, p, "its connection closed, the grace time passed");
+            }
+            if (t->phase == T201_RUNNING && t201_forfeits_due(t)) {   /* (deferred by t201_close_round or t201_forfeit) */
+                t201_settle(s, t, t->round);
+                t201_check_round(s, t);
+            }
+            int lo = t201_lo(t, t->round);
+            for (int k = lo; t->phase == T201_RUNNING && k < 2 * lo; k++) {
+                T201Match *m = &t->m[k];
+                if (m->decided || m->nrep != 1 || s->now - m->first_at < wait) continue;
+                const char *pol = getenv("SSBU_T201_DISPUTE");
+                int present = !pol || !*pol || !strcmp(pol, "present");
+                uint32_t w = m->rep[0].winner;
+                if (present && m->npresent == 1) w = m->present[0];
+                nex_log(s, 1, "201 tourney %u: match %d: only pid %u reported (winner %u) in %.0f s (SSBU_T201_REPORT_WAIT)", t->tid, k, m->rep[0].pid, m->rep[0].winner, wait);
+                t201_decide(s, t, k, w, present && m->npresent == 1 ? "wait, the only one present" : "wait, the one report");
+                t201_check_round(s, t);
+            }
+        }
+        int pending = 0, here = 0;
+        for (int i = 0; i < t->np; i++) {
+            T201Player *p = &t->p[i];
+            if (p->push_at > 0 && s->now >= p->push_at) {
+                p->push_at = 0;
+                if (!p->left && !p->detached) {
+                    uint64_t pid = p->pid;
+                    nex_notify(s, &pid, 1, 201000, pid, t->tid, (uint64_t)p->push_state, "", 0);
+                    if (pid == g->me.pid) t201_pushed(&g->me, 201000, t->tid, (uint64_t)p->push_state);
+                    if (t->is_auto) nex_log(s, 1, "201 bracket: notification 201000 (%u, %d) sent", t->tid, p->push_state);
+                    else nex_log(s, 1, "201 tourney %u: push (%u, %d) to pid %u", t->tid, t->tid, p->push_state, p->pid);
+                }
+            }
+            if (p->push_at > 0 || p->repush || p->lag) pending++;
+            if (!p->left && !p->detached) here++;
+        }
+        /* (an over tourney is kept while its players may still ask for its status: until all left, or 10 min) */
+        if (t->phase == T201_OVER && !pending && (!here || s->now - t->over_at >= 600) && !t->is_auto) {
+            nex_log(s, 1, "201 tourney %u: over, closed", t->tid);
+            t201_free_tourney(g, t);
+        }
+    }
+}
+
 /* SSBU_T201_NOTIFY: notifications sent to the player once joined, one every SSBU_T201_NOTIFY_GAP seconds (default 5),
  * the first 5 s after joining. A comma-separated list (at most 64) of TYPE[-TYPE2][:P1[:P2[:P3]]]: notification
  * {source: the player, TYPE, param1 P1 (default: the event), param2 P2 (default 1), text "", param3 P3 (default 0)};
  * e.g. "201000:7:0,201000:7:1" ("201000::0": param1 the event). (The game's listener takes types 201000-201999: param1 a match id, param2 a state
  * byte, the first one taken only with param2 0.) A probe, for one player. */
-typedef struct { uint32_t type; uint64_t p1, p2, p3; } T201Push;
-static struct { uint64_t pid, event; double next; T201Push item[64]; int n, at, on; } t201_probe;
-static int t201_parse_notify(const char *v, uint64_t event) {
+static int t201_parse_notify(T201Probe *pr, const char *v, uint64_t event) {
     int n = 0;
     while (v && *v && n < 64) {
         char *e;
@@ -1611,8 +2110,8 @@ static int t201_parse_notify(const char *v, uint64_t event) {
             if (e != f) p[i] = x;   /* (an empty field keeps its default: "201000::0") */
         }
         for (unsigned long t = a; t <= b && n < 64; t++) {
-            t201_probe.item[n].type = (uint32_t)t;
-            t201_probe.item[n].p1 = p[0]; t201_probe.item[n].p2 = p[1]; t201_probe.item[n].p3 = p[2];
+            pr->item[n].type = (uint32_t)t;
+            pr->item[n].p1 = p[0]; pr->item[n].p2 = p[1]; pr->item[n].p3 = p[2];
             n++;
         }
         if (*e != ',') break;
@@ -1621,25 +2120,34 @@ static int t201_parse_notify(const char *v, uint64_t event) {
     return n;
 }
 static void t201_probe_start(NexServer *s, uint64_t pid, uint64_t event) {
-    memset(&t201_probe, 0, sizeof t201_probe);
-    t201_probe.n = t201_parse_notify(getenv("SSBU_T201_NOTIFY"), event);
-    if (!t201_probe.n) return;
-    t201_probe.pid = pid; t201_probe.event = event; t201_probe.on = 1; t201_probe.next = s->now + 5;
-    nex_log(s, 1, "201 probe: %d notification(s) from type %u to send pid %llu, event %llu", t201_probe.n, t201_probe.item[0].type,
+    T201Probe *pr = &t201_of(s)->probe;
+    memset(pr, 0, sizeof *pr);
+    pr->n = t201_parse_notify(pr, getenv("SSBU_T201_NOTIFY"), event);
+    if (!pr->n) return;
+    pr->pid = pid; pr->event = event; pr->on = 1; pr->next = s->now + 5;
+    nex_log(s, 1, "201 probe: %d notification(s) from type %u to send pid %llu, event %llu", pr->n, pr->item[0].type,
             (unsigned long long)pid, (unsigned long long)event);
 }
 static void t201_probe_tick(NexServer *s) {
-    if (!t201_probe.on || s->now < t201_probe.next) return;
-    if (t201_probe.at >= t201_probe.n) { t201_probe.on = 0; nex_log(s, 1, "201 probe: all sent"); return; }
+    if (!s->t201) return;
+    T201Probe *pr = &s->t201->probe;
+    if (!pr->on || s->now < pr->next) return;
+    if (pr->at >= pr->n) { pr->on = 0; nex_log(s, 1, "201 probe: all sent"); return; }
     const char *g = getenv("SSBU_T201_NOTIFY_GAP");
     double gap = g && *g ? atof(g) : 5;
     if (!(gap > 0)) gap = 5;
-    const T201Push *it = &t201_probe.item[t201_probe.at++];
-    nex_notify(s, &t201_probe.pid, 1, it->type, t201_probe.pid, it->p1, it->p2, "", it->p3);
-    t201_pushed(it->type, it->p1, it->p2);
+    const T201Push *it = &pr->item[pr->at++];
+    nex_notify(s, &pr->pid, 1, it->type, pr->pid, it->p1, it->p2, "", it->p3);
+    t201_pushed(&s->t201->me, it->type, it->p1, it->p2);
     nex_log(s, 1, "201 probe: notification %u (param1 %llu, param2 %llu, param3 %llu) sent (%d of %d; next in %.0f s)", it->type,
-            (unsigned long long)it->p1, (unsigned long long)it->p2, (unsigned long long)it->p3, t201_probe.at, t201_probe.n, gap);
-    t201_probe.next = s->now + gap;
+            (unsigned long long)it->p1, (unsigned long long)it->p2, (unsigned long long)it->p3, pr->at, pr->n, gap);
+    pr->next = s->now + gap;
+}
+static void t201_free(NexServer *s) {
+    if (!s->t201) return;
+    while (s->t201->list) t201_free_tourney(s->t201, s->t201->list);
+    free(s->t201);
+    s->t201 = NULL;
 }
 static int hex_nibble(char ch) {
     return ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10 : -1;
@@ -1649,7 +2157,7 @@ static uint32_t t201_answer(NexServer *s, NexConn *c, NexIn *in, NexOut *out, un
     size_t n = in->end > in->p ? in->end - in->p : 0, shown = n < 256 ? n : 256;
     for (size_t i = 0; i < shown; i++) snprintf(hex + 2 * i, 3, "%02x", in->d[in->p + i]);
     hex[2 * shown] = 0;
-    if (n > shown) strcat(hex, "..");
+    if (n > shown) strcat(hex, "..");   /* (SSBU_NEX_LOG_FULL=1: the whole body, server_message) */
     in->p = in->end;
     snprintf(name, sizeof name, "SSBU_T201_%u", method);
     const char *body = getenv(name);
@@ -1666,58 +2174,65 @@ static uint32_t t201_answer(NexServer *s, NexConn *c, NexIn *in, NexOut *out, un
         nex_log(s, 1, "201/%u from pid %llu (%zu B): %s -> %zu byte(s) from %s", method, (unsigned long long)c->pid, n, n ? hex : "(nothing)", k, name);
         return 0;
     }
-    if (!strcmp(getenv("SSBU_T201"), "auto")) {
+    const char *mode = getenv("SSBU_T201");
+    int is_auto = !strcmp(mode, "auto"), is_bracket = !strcmp(mode, "bracket");
+    if (is_auto || is_bracket) {
         /* The forms the game's TournamentProtocolClient reads (tools/dev/rmc_find.py on 13.0.5): methods 9, 10, 11, 13 and
-         * 14 answer a u32; 12 a structure: the status, t201_status; the others are read as nothing at all. */
+         * 14 answer a u32; 12 a structure: the status; the others are read as nothing at all. */
+        const uint8_t *b = in->d + in->end - n;
+        char howbuf[400];
         const char *how = "nothing";
         if (method == 9) {
-            /* (SSBU_T201_NOTIFY: once joined, the server sends this player notifications of the given types one by one,
-             * to find which the tournament waits for; the event's id read from the request) */
-            uint64_t event = 0;
-            if (n >= 13) for (int i = 7; i >= 0; i--) event = event << 8 | in->d[in->end - n + 5 + i];
-            memset(&t201_me, 0, sizeof t201_me);
-            t201_me.pid = c->pid; t201_me.event = event; t201_me.state = 0xff;
-            {   /* (the request's first player entry, a structure: header at 23, after {u64, u32, u16, count}) */
-                const uint8_t *b = in->d + in->end - n;
-                if (n >= 28) {
-                    size_t len = 5 + ((size_t)b[24] | (size_t)b[25] << 8 | (size_t)b[26] << 16 | (size_t)b[27] << 24);
-                    if (23 + len <= n && len <= sizeof t201_me.elem) { memcpy(t201_me.elem, b + 23, len); t201_me.elen = len; }
-                }
-            }
-            t201_bracket_start(s);
-            if (!t201_br.on) t201_probe_start(s, c->pid, event);
-            else memset(&t201_probe, 0, sizeof t201_probe);   /* (SSBU_T201_NOTIFY not used: the bracket pushes) */
-            /* (what joining answers: an entry id; 0 is taken as "the tourney has ended") */
-            no_u32(out, (uint32_t)t201_env("SSBU_T201_JOIN", 1));
-            how = "u32 (SSBU_T201_JOIN, else 1)";
+            /* (what joining answers: an entry id - the tourney's; 0 is taken as "the tourney has ended") */
+            no_u32(out, t201_join(s, c, b, n, is_auto, howbuf, sizeof howbuf));
+            how = howbuf;
         } else if (method == 10 || method == 11 || method == 13 || method == 14) {
-            if (method == 14) t201_bracket_result(s, in->d + in->end - n, n);
+            if (method == 14) t201_result(s, c, b, n);
+            else if (method == 13) t201_present(s, c, b, n);
+            else if (method == 11) t201_leave(s, c);
             no_u32(out, 1);   /* (the game's callbacks take 0 from 13 and 14 as an error) */
             how = "u32 1";
         } else if (method == 12) {
-            if (t201_br.on && t201_br.lag) {   /* (the first status after a result: the bracket as it stood, then the push) */
-                int cur = t201_br.cur, mine = t201_br.mine, len[32];
-                uint32_t list[32][2];
-                memcpy(list, t201_br.list, sizeof list); memcpy(len, t201_br.len, sizeof len);
-                t201_br.cur = t201_br.lag_cur; t201_br.mine = t201_br.lag_mine;
-                memcpy(t201_br.list, t201_br.lag_list, sizeof list); memcpy(t201_br.len, t201_br.lag_len, sizeof len);
-                how = t201_bracket_status(out);
-                t201_br.cur = cur; t201_br.mine = mine;
-                memcpy(t201_br.list, list, sizeof list); memcpy(t201_br.len, len, sizeof len);
-                t201_br.lag = 0;
-                t201_br.push_state = t201_br.cur; t201_br.push_at = s->now + 1.5;
-                t201_br.repush = 0;
-            } else how = t201_br.on ? t201_bracket_status(out) : t201_status(out);
-            if (t201_br.on && t201_br.repush && t201_br.push_at <= 0) {
+            T201Tourney *t;
+            T201Player *p = t201_find(s, c->pid, &t);
+            if (!p) how = t201_status(&t201_of(s)->me, out, howbuf, sizeof howbuf);
+            else if (t->phase == T201_FILLING) {
+                /* (the game polls only after the push (tid, 0): b46baac4 :1882 -> :2085. Asked before, the bracket it
+                 * would start with now - the same seeding - rather than none: a status with no round-0 match throws) */
+                T201View v;
+                uint32_t keep[T201_MAX];
+                memcpy(keep, t->slot, sizeof keep);
+                t201_seed(t, t->slot);
+                t201_round0(t, &v, t->slot);
+                t->snap[0] = v;
+                t201_bracket_status(s, t, p, &t->snap[0], 0, 0, out, howbuf, sizeof howbuf);
+                memcpy(t->slot, keep, sizeof keep);
+                nex_log(s, 1, "201 tourney %u: STATUS ASKED WHILE FILLING (%d of %d) by pid %u: the roster padded with made-up players", t->tid, t->np, t->size, p->pid);
+                how = howbuf;
+            } else if (p->lag) {   /* (the first status after its round closed, won: the bracket as it stood, then the push) */
+                how = t201_bracket_status(s, t, p, &t->snap[p->lag_view], p->C, p->lag_D, out, howbuf, sizeof howbuf);
+                p->lag = 0;
+                t201_push_at(p, p->D, s->now + 1.5, 0);
+                strncat(howbuf, " (as it stood: the push follows in 1.5 s)", sizeof howbuf - strlen(howbuf) - 1);
+            } else {
+                how = t201_bracket_status(s, t, p, &t->snap[p->view], p->C, p->D, out, howbuf, sizeof howbuf);
+                /* (its match decided, or its own report in, and the round still open: this was its post-battle poll,
+                 * the stale D r view of (i); the game won't poll again, so the close pushes at once) */
+                const T201Match *m = p->mine ? &t->m[p->mine] : NULL;
+                int reported = 0;
+                for (int i = 0; m && i < m->nrep; i++) if (m->rep[i].pid == p->pid) reported = 1;
+                if (!p->out && !p->left && !p->detached && m && (m->decided || reported)) p->post_polled = 1;
+            }
+            if (p && t->phase != T201_FILLING && p->repush && p->push_at <= 0 && !p->left) {
                 /* (after a result: the round's push again, 1.5 s after the status that follows it - if the game took
                  * the first one before its post-battle poll it is a no-op; if it missed it, this clears its wait) */
-                t201_br.repush = 0; t201_br.push_state = t201_br.cur; t201_br.push_at = s->now + 1.5;
+                t201_push_at(p, p->D, s->now + 1.5, 0);
             }
         }
-        nex_log(s, 1, "201/%u from pid %llu (%zu B): %s -> %s (SSBU_T201=auto)", method, (unsigned long long)c->pid, n, n ? hex : "(nothing)", how);
+        nex_log(s, 1, "201/%u from pid %llu (%zu B): %s -> %s (SSBU_T201=%s)", method, (unsigned long long)c->pid, n, n ? hex : "(nothing)", how, mode);
         return 0;
     }
-    long zeros = strtol(getenv("SSBU_T201"), NULL, 10);
+    long zeros = strtol(mode, NULL, 10);
     if (zeros < 0 || zeros > 4096) zeros = 0;
     for (long i = 0; i < zeros; i++) no_u8(out, 0);
     nex_log(s, 1, "201/%u from pid %llu (%zu B): %s -> %ld zero byte(s) (SSBU_T201)", method, (unsigned long long)c->pid, n, n ? hex : "(nothing)", zeros);
@@ -1811,6 +2326,8 @@ void nex_server_free(NexServer *s) {
     free(s->identity);
     nex_ranked_free(s);
     free(s->powers);
+    t201_free(s);
+    free(s->accts);
     free(s->arena.p);
     if (s->store.destroy) s->store.destroy(s->store.ctx);
     free(s);
@@ -2007,6 +2524,6 @@ void nex_server_tick(NexServer *s, double now) {
         }
     nex_ranked_tick(s, now);
     t201_probe_tick(s);
-    t201_bracket_tick(s);
+    nex_t201_tick(s);
     end_call(s);
 }

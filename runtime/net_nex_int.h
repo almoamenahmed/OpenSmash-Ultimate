@@ -131,6 +131,11 @@ struct NexServer {
     uint64_t next_round;
     /* the players' fighter records (DataStore 82 / 84): NEX_POWER_ENTRY bytes each, pid then the record */
     uint8_t *powers; int npowers, cappowers;
+    /* Tourney (protocol 201): its brackets, players and probe state (net_nex_core.c; NULL until the first 201 call) */
+    struct T201 *t201;
+    /* pid -> its account key, the NSA id of its login token (10/6): the u64 the game finds itself by in a tourney
+     * status. A table, as the authentication connection that carries the token is not the secure one that sends 201. */
+    struct { uint64_t pid, account; } *accts; int naccts, capaccts;
 };
 
 /* rng: the system's, or the test's (io.random) */
@@ -151,3 +156,12 @@ uint32_t nex_rating_of(NexServer *s, uint64_t pid);
 void nex_ranked_free(NexServer *s);
 void nex_ranked_tick(NexServer *s, double now);
 void nex_notify(NexServer *s, const uint64_t *pids, uint32_t n, uint32_t kind, uint64_t source, uint64_t p1, uint64_t p2, const char *text, uint64_t p3);
+
+/* ---- Tourney (net_nex_core.c) ---- */
+/* 1 when pid plays in a running bracket and its match is not over: tag the match's gathering (NexSession.t201_tag),
+ * tid and key the tourney's and the match's (for the log); 0: an ordinary search */
+int nex_t201_tag(NexServer *s, uint64_t pid, uint32_t game_mode, uint64_t *tag, uint32_t *tid, uint32_t *key);
+void nex_t201_gone(NexServer *s, NexConn *c);          /* its secure connection closed: a forfeit after a grace time */
+void nex_t201_back(NexServer *s, uint64_t pid);        /* logged in to the secure server (again) */
+void nex_t201_tick(NexServer *s);
+uint64_t nex_account_of(NexServer *s, uint64_t pid, int *known);   /* the login's account key (0, *known 0: none) */
