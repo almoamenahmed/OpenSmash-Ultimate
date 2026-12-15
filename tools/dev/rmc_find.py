@@ -306,6 +306,7 @@ def main():
     ap.add_argument("--table-depth", type=int, default=2, help="calls followed from each table entry (default 2)")
     ap.add_argument("--refs", action="append", help="dump the code that reaches a range: HEX[:LENGTH] (repeatable), and the functions it takes the addresses of")
     ap.add_argument("--string", action="append", help="dump the code that reaches a string (exact text, NUL-ended; repeatable), and the code reaching data that points to it")
+    ap.add_argument("--follow-vtables", type=int, default=0, help="a dumped function that builds a vtable's address (a data pointer whose slots point at code): its first N slots are listed and dumped too (0: off)")
     ap.add_argument("--callers", action="append", help="list and dump the functions that call this one (hex; repeatable)")
     ap.add_argument("--callers-depth", type=int, default=3, help="levels of callers followed up (default 3)")
     ap.add_argument("--const", action="append", help="list (and dump) the functions that build a number in LO-HI (repeatable)")
@@ -517,6 +518,7 @@ def main():
     out.append("")
 
     dumped = 0
+    seen_vt = set()
     while queue and dumped < a.max:
         start = queue.pop(0)
         reason, depth, take = why[start]
@@ -530,6 +532,16 @@ def main():
         out.extend(lines)
         out.append("")
         dumped += 1
+        if a.follow_vtables:   # (vtables this function builds: e.g. a constructor's - the class's methods)
+            for v in dict.fromkeys(built):
+                if v and not (mod.text.mem <= v < mod.text.end) and v not in seen_vt:
+                    slots = vtable_slots(mod, rels, v, mod.text, a.follow_vtables)
+                    if len(slots) >= 2:
+                        seen_vt.add(v)
+                        out.append(f"  (vtable {v:#x} built here: " + " ".join(f"[{i}] {t:#x}" for i, t in enumerate(slots)) + ")")
+                        for i, t in enumerate(slots):
+                            names.setdefault(t, f"vtable {v:#x}[{i}]")
+                            want(t, f"vtable {v:#x} slot {i} (built by {start:#x})", max(depth, a.depth - 1))
         if take:   # (--refs: the functions whose addresses it takes - callbacks it registers - are wanted too)
             for v in dict.fromkeys(built):
                 if v and mod.text.mem <= v < mod.text.end:
