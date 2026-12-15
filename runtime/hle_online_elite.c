@@ -483,17 +483,29 @@ static void tw_class(u64 obj, char *out, size_t cap) {
     for (; i + 1 < cap; i++) { char ch = (char)tw_rd(nm + i, 1); if (ch < 32 || ch > 126) break; out[i] = ch; }
     out[i] = 0;
 }
-/* The scene manager [[main+0x523cd78]+0x20] (gpu_news.c reads the current scene at its +0x60): every object it points
- * to in its first 0x200 bytes, by class, and the current scene's class - logged when it changes, to name the scene ""
- * after a tourney battle and what decides the next one. */
+/* The scene manager X = [[main+0x523cd78]+0x20] (gpu_news.c reads the current scene's record at X+0x60: a name at its
+ * +0x10). Its first 0x200 bytes: every qword that points to a record with a name at +0x10 (a scene's record: the current
+ * one, and, looked for, the one asked next), and the plain values (not pointers into the heap) by offset - logged when
+ * they change, to tell the good blank scene before the bracket (about 0.1 s) from the one after a battle that never ends. */
+static int tw_name(u64 p, char *out, size_t cap) {
+    size_t i = 0;
+    if (!p) return 0;
+    for (; i + 1 < cap; i++) { char ch = (char)tw_rd(p + 0x10 + i, 1); if (ch < 32 || ch > 126) break; out[i] = ch; }
+    out[i] = 0;
+    return i >= 4 && tw_rd(p + 0x10 + i, 1) == 0;
+}
 static void tw_scenes(char *line, size_t cap) {
-    u64 base = rt_module_main.base, x = tw_rd(tw_rd(base + 0x523cd78, 8) + 0x20, 8);
+    u64 base = rt_module_main.base, q = tw_rd(base + 0x523cd78, 8), x = tw_rd(q + 0x20, 8);
     int n = snprintf(line, cap, "scene manager %#llx:", (unsigned long long)x);
     for (u64 off = 0; x && off < 0x200 && n < (int)cap - 120; off += 8) {
-        char nm[96];
+        char nm[48];
         u64 o = tw_rd(x + off, 8);
-        tw_class(o, nm, sizeof nm);
-        if (nm[0]) n += snprintf(line + n, cap - n, " +%#llx %s", (unsigned long long)off, nm);
+        if (tw_name(o, nm, sizeof nm)) n += snprintf(line + n, cap - n, " +%#llx -> \"%s\"", (unsigned long long)off, nm);
+        else if (o && (o < 0x1000000000ull || o >> 48)) n += snprintf(line + n, cap - n, " +%#llx=%#llx", (unsigned long long)off, (unsigned long long)o);
+    }
+    for (u64 off = 0; q && off < 0x80 && n < (int)cap - 60; off += 8) {   /* (its root too) */
+        u64 o = tw_rd(q + off, 8);
+        if (o && (o < 0x1000000000ull || o >> 48)) n += snprintf(line + n, cap - n, " root+%#llx=%#llx", (unsigned long long)off, (unsigned long long)o);
     }
 }
 #define TW_HOOK(i) static void tw_entry##i(Cpu *c) { u64 lr = c->x[30]; \
@@ -501,6 +513,7 @@ static void tw_scenes(char *line, size_t cap) {
     c->x[30] = lr; rt_lookup(tw_orig[i])(c); }
 TW_HOOK(0) TW_HOOK(1) TW_HOOK(2) TW_HOOK(3)
 static int tq_entries(u64 S, char *out, size_t cap);
+static void tq_scene(char name[32]);
 static DWORD WINAPI tw_main(LPVOID arg) {
     (void)arg;
     char last[4096] = "", line[4096];
@@ -536,7 +549,11 @@ static DWORD WINAPI tw_main(LPVOID arg) {
             static char sc_last[2048];
             char sc[2048];
             tw_scenes(sc, sizeof sc);
-            if (strcmp(sc, sc_last)) { fprintf(stderr, "[tourney] scenes: %s\n", sc); fflush(stderr); strcpy(sc_last, sc); }
+            static char cur_last[32];
+            char cur[32];
+            tq_scene(cur);   /* (logged in a blank scene, and once as each named scene starts) */
+            if (strcmp(sc, sc_last) && (!cur[0] || strcmp(cur, cur_last))) { fprintf(stderr, "[tourney] scenes (\"%s\"): %s\n", cur, sc); fflush(stderr); strcpy(sc_last, sc); }
+            strcpy(cur_last, cur);
             char cls[96];
             tw_class(o, cls, sizeof cls);
             static char seq_last[96];
@@ -617,6 +634,75 @@ static void tq_gate(Cpu *c) {
         fflush(stderr);
     }
 }
+/* Who takes S's requests off its queue: the queue's size watched at each frame end (the first frame it drops, with the
+ * scene), and two suspects hooked - main+0x16955b0 (the deque's erase, also used by the push's dedupe) and main+0x1555090
+ * (the waiting room's step that ran as (6, 0) went) - each logging the size before and after; main+0x16a20e0 (S's
+ * update, reached through a pointer) counted, its calls a second logged with the scene. */
+static u64 te_orig, tr_orig, tu_orig;
+static volatile long tu_calls;
+static void te_hook(Cpu *c) {
+    u64 lr = c->x[30], a0 = c->x[0], S = tq_S(), b = S ? tw_rd(S + 0x26918, 8) : 0;
+    c->x[30] = lr;
+    rt_lookup(te_orig)(c);
+    static volatile long lines;
+    if (lines++ < 200) {
+        char sc[32];
+        tq_scene(sc);
+        fprintf(stderr, "[tourney] deque erase 0x16955b0 (x0 %s%#llx) from main+%#llx, scene \"%s\": S queue size %llu -> %llu\n",
+                S && a0 == S + 0x268f0 ? "S+0x268f0 " : S && a0 == S + 0x26920 ? "S+0x26920 " : "", (unsigned long long)a0,
+                (unsigned long long)(lr - rt_module_main.base), sc, (unsigned long long)b, (unsigned long long)(S ? tw_rd(S + 0x26918, 8) : 0));
+        fflush(stderr);
+    }
+}
+static void tr_hook(Cpu *c) {
+    u64 lr = c->x[30], o = c->x[0], S = tq_S(), b = S ? tw_rd(S + 0x26918, 8) : 0, h = tw_rd(o + 0x1c8, 8);
+    c->x[30] = lr;
+    rt_lookup(tr_orig)(c);
+    u64 a = S ? tw_rd(S + 0x26918, 8) : 0, h2 = tw_rd(o + 0x1c8, 8), base = rt_module_main.base;
+    static volatile long lines;
+    if ((a != b || h != h2) && lines++ < 50) {
+        fprintf(stderr, "[tourney] waiting-room step 0x1555090 (%#llx) from main+%#llx: S queue size %llu -> %llu, handler main+%#llx -> main+%#llx\n",
+                (unsigned long long)o, (unsigned long long)(lr - base), (unsigned long long)b, (unsigned long long)a,
+                (unsigned long long)(h - base), (unsigned long long)(h2 - base));
+        fflush(stderr);
+    }
+}
+static void tu_hook(Cpu *c) {
+    u64 lr = c->x[30];
+    static u64 lr_seen;
+    if (lr != lr_seen) {
+        lr_seen = lr;
+        fprintf(stderr, "[tourney] S update 0x16a20e0 (x0 %#llx%s) called from main+%#llx\n", (unsigned long long)c->x[0],
+                c->x[0] == tq_S() ? ": S" : "", (unsigned long long)(lr - rt_module_main.base));
+        fflush(stderr);
+    }
+    tu_calls++;
+    c->x[30] = lr;
+    rt_lookup(tu_orig)(c);
+}
+static void tq_poll(Cpu *c, const u64 args[8], void *ctx) {
+    (void)c; (void)args; (void)ctx;
+    static u64 last_size, frame, sec_frame;
+    static long last_calls;
+    static char last_sc[32];
+    u64 S = tq_S();
+    char sc[32];
+    tq_scene(sc);
+    frame++;
+    if (S) {
+        u64 n = tw_rd(S + 0x26918, 8), n2 = tw_rd(S + 0x26948, 8);
+        if (n < last_size) { fprintf(stderr, "[tourney] S queue drained %llu -> %llu at frame %llu, scene \"%s\" (queue 2 size %llu)\n",
+                                     (unsigned long long)last_size, (unsigned long long)n, (unsigned long long)frame, sc, (unsigned long long)n2); fflush(stderr); }
+        last_size = n;
+    }
+    if (strcmp(sc, last_sc)) { strcpy(last_sc, sc); sec_frame = 0; }
+    if (++sec_frame % 60 == 0 && (!sc[0] || sec_frame <= 600)) {   /* (each second: in a blank scene, and the first 10 s of each scene) */
+        long calls = tu_calls;
+        fprintf(stderr, "[tourney] S update calls in the last second: %ld (scene \"%s\", %llu s in)\n", calls - last_calls, sc, (unsigned long long)(sec_frame / 60));
+        last_calls = calls;
+        fflush(stderr);
+    }
+}
 static struct { int melee, blank, stage; } tk;
 static void tq_kick(Cpu *c, const u64 args[8], void *ctx) {
     (void)args; (void)ctx;
@@ -658,6 +744,12 @@ static void tq_kick(Cpu *c, const u64 args[8], void *ctx) {
 static void tq_install(void) {
     tq_orig = rt_hook_function(rt_module_main.base + 0x1692ac0, rt_native(tq_push, "online scene request (probe)"));
     tg_orig = rt_hook_function(rt_module_main.base + 0x16a2da0, rt_native(tq_gate, "online scene gate (probe)"));
+    te_orig = rt_hook_function(rt_module_main.base + 0x16955b0, rt_native(te_hook, "online scene deque erase (probe)"));
+    tr_orig = rt_hook_function(rt_module_main.base + 0x1555090, rt_native(tr_hook, "waiting-room step (probe)"));
+    tu_orig = rt_hook_function(rt_module_main.base + 0x16a20e0, rt_native(tu_hook, "online scene update (probe)"));
+    frame_hook_add(FRAME_HOOK_END, 299, NULL, tq_poll, NULL);
+    fprintf(stderr, "[tourney] SSBU_TOURNEY_PROBE=1: S's queue drain watched; hooks: erase %s, waiting-room step %s, S update %s\n",
+            te_orig ? "ok" : "failed", tr_orig ? "ok" : "failed", tu_orig ? "ok" : "failed");
     const char *k = getenv("SSBU_TOURNEY_KICK");
     int kick = k && !strcmp(k, "1");
     if (kick) frame_hook_add(FRAME_HOOK_END, 300, NULL, tq_kick, NULL);
