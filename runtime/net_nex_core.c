@@ -1548,16 +1548,19 @@ static const char *t201_bracket_status(NexOut *out) {
     for (int k = 1; k <= keys; k++) {
         no_u32(out, (uint32_t)k);
         size_t mi = no_struct_begin(out, 0);
-        /* {key, the key of the match its winner goes on to (0: the final), round, state (5: decided, 0xff not yet), 0}.
-         * After a battle the tourney sequence (state 17, main+0x23825a0 -> main+0x239acc0) waits for the player's match to
-         * be decided: its record's state 5, and its winner found in the list of the match its second field names (runs
-         * U-AG sent 1 there, the final's empty list, and 0xff: a blank scene for good). */
+        /* {key, the key of the match its winner goes on to (0: the final), round, stage (0xff: none), u8, List pids,
+         * state, u64}. The game's record of a match (main+0x170a1a0, M+0x550, 0x40 each): +0 key, +4 next, +8 round,
+         * +9 state = {0,1,2,3,4,5,5}[the u8 after the pids] (values above 6 leave it), +0x10 the stage looked up (0xff: none),
+         * +0x18 the u8 after the stage. After a battle the tourney sequence (state 17, main+0x23825a0 -> main+0x239acc0)
+         * waits for the player's match to be decided: its record's state 5, and its winner found in the list of the
+         * match its second field names. Runs AH and AI sent 5 in the stage byte: the record's state stayed 0, a blank
+         * scene for good. */
         int decided = t201_round_of(k) < t201_br.cur && t201_br.len[k] == 2 && (k == 1 || t201_br.len[k >> 1] == 2);
         no_u32(out, (uint32_t)k); no_u32(out, (uint32_t)(k >> 1)); no_u8(out, (uint32_t)t201_round_of(k));
-        no_u8(out, decided ? (uint32_t)t201_env("SSBU_T201_DONE", 5) : 0xff); no_u8(out, 0);
+        no_u8(out, 0xff); no_u8(out, 0);
         no_u32(out, (uint32_t)t201_br.len[k]);
         for (int i = 0; i < t201_br.len[k]; i++) no_u32(out, t201_br.list[k][i]);
-        no_u8(out, 0); no_u64(out, 0);
+        no_u8(out, decided ? (uint32_t)t201_env("SSBU_T201_DONE", 5) : (uint32_t)t201_env("SSBU_T201_OPEN", 0)); no_u64(out, 0);
         no_struct_end(out, mi);
     }
     const char *acc = getenv("SSBU_T201_ACCOUNT");
