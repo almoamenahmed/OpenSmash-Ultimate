@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "host.h"
+#include "frame_hooks.h"
 
 static int elite_game(void) {
     static int game = -1;
@@ -499,9 +500,10 @@ static void tw_scenes(char *line, size_t cap) {
     if (tw_obj != c->x[0]) { tw_obj = c->x[0]; fprintf(stderr, "[tourney] the scene sequence is %#llx (seen at main+%#llx)\n", (unsigned long long)tw_obj, (unsigned long long)tw_at[i]); } \
     c->x[30] = lr; rt_lookup(tw_orig[i])(c); }
 TW_HOOK(0) TW_HOOK(1) TW_HOOK(2) TW_HOOK(3)
+static int tq_entries(u64 S, char *out, size_t cap);
 static DWORD WINAPI tw_main(LPVOID arg) {
     (void)arg;
-    char last[1024] = "", line[1024];
+    char last[4096] = "", line[4096];
     u64 base = rt_module_main.base;
     for (int quiet = 0;; Sleep(500)) {
         u64 o = tw_obj, h = o ? tw_rd(o + 0x1c8, 8) : 0;
@@ -519,6 +521,14 @@ static DWORD WINAPI tw_main(LPVOID arg) {
                           depth, (int)tw_rd(m + 0x178, 4), (unsigned)tw_rd(m + 0x17c, 4), (unsigned)tw_rd(m + 0x188, 1), (unsigned)tw_rd(m + 0x189, 1),
                           (unsigned)tw_rd(m + 0x18a, 1), (unsigned)tw_rd(m + 0x548, 1), (unsigned)tw_rd(m + 0x549, 1),
                           (unsigned long long)tw_rd(m + 0x1e8, 8), (unsigned long long)tw_rd(m + 0x1f0, 8));
+        }
+        {
+            u64 S = om ? tw_rd(om + 0x88, 8) : 0;
+            if (S) {
+                n += snprintf(line + n, sizeof line - n, "S +0x74 %u, +0x269c0 %#llx, queue ", (unsigned)tw_rd(S + 0x74, 4), (unsigned long long)tw_rd(S + 0x269c0, 8));
+                n += tq_entries(S, line + n, sizeof line - n);
+                n += snprintf(line + n, sizeof line - n, ", queue 2 size %llu; ", (unsigned long long)tw_rd(S + 0x26948, 8));
+            }
         }
         snprintf(line + n, sizeof line - n, "UI +0xf8 %#llx +0x142 %llu, busy +0x98 %llu",
                  (unsigned long long)(x ? tw_rd(x + 0xf8, 8) : 0), (unsigned long long)(x ? tw_rd(x + 0x142, 1) : 0), (unsigned long long)(g ? tw_rd(g + 0x98, 1) : 0));
@@ -547,9 +557,117 @@ static DWORD WINAPI tw_main(LPVOID arg) {
     }
     return 0;
 }
+/* ---- (probe, SSBU_TOURNEY_PROBE=1) the online scene controller S = [OM+0x88] after a tourney battle ----
+ * main+0x1692ac0 (S, kind, arg) queues a request on S (a deque of {u8 kind, u32 arg}: map +0x268f8, start +0x26910,
+ * size +0x26918; a second deque's size at +0x26948). The waiting room queued (6, 0) just before the bracket scene;
+ * after a battle the game stays on a blank scene. S's own update goes on (0x16a2da0 (S, 7, ..) is its gate: 0 while
+ * either deque holds something). Logged: every request (its caller), the gate's answer when it changes, and on the
+ * watch line S+0x74, both deques' sizes and the first queue's entries.
+ * SSBU_TOURNEY_KICK=1 (a test): 3 s into the blank scene after a battle, with the tourney manager idle: (a) if a deque
+ * holds something, it is emptied (its size set to 0); (b) 3 s later, if still blank, (6, 0) is queued as the waiting
+ * room did. Once per battle, on the game's thread (the frame end). */
+static u64 tq_orig, tg_orig;
+static u64 tq_S(void) {
+    u64 om = tw_rd(tw_rd(rt_module_main.base + 0x52c4c58, 8) + 8, 8);
+    return om ? tw_rd(om + 0x88, 8) : 0;
+}
+static void tq_scene(char name[32]) {   /* (as gpu_news.c: [[[main+0x523cd78]+0x20]+0x60]+0x10) */
+    u64 p = tw_rd(tw_rd(tw_rd(rt_module_main.base + 0x523cd78, 8) + 0x20, 8) + 0x60, 8);
+    int i = 0;
+    for (; p && i < 31; i++) { char ch = (char)tw_rd(p + 0x10 + i, 1); if (ch < 32 || ch > 126) break; name[i] = ch; }
+    name[i] = 0;
+}
+static int tq_entries(u64 S, char *out, size_t cap) {   /* (the first queue: "kind:arg" each, at most 8) */
+    u64 size = tw_rd(S + 0x26918, 8), start = tw_rd(S + 0x26910, 8), map = tw_rd(S + 0x268f8, 8);
+    int n = snprintf(out, cap, "%llu [", (unsigned long long)size);
+    for (u64 i = 0; i < size && i < 8 && n < (int)cap - 32; i++) {
+        u64 k = start + i, blk = tw_rd(map + (k >> 9) * 8, 8), e = blk ? tw_rd(blk + (k & 0x1ff) * 8, 8) : 0;
+        n += snprintf(out + n, cap - n, "%s%u:%#x", i ? " " : "", (unsigned)(e & 0xff), (unsigned)(e >> 32));
+    }
+    n += snprintf(out + n, cap - n, "]");
+    return n;
+}
+static void tq_push(Cpu *c) {
+    u64 lr = c->x[30], S = c->x[0];
+    unsigned kind = (unsigned)(c->x[1] & 0xff), arg = (unsigned)c->x[2];
+    char before[160], sc[32];
+    tq_entries(S, before, sizeof before);
+    tq_scene(sc);
+    c->x[30] = lr;
+    rt_lookup(tq_orig)(c);
+    static volatile long lines;
+    if (lines++ < 400) {
+        char after[160];
+        tq_entries(S, after, sizeof after);
+        fprintf(stderr, "[tourney] S request (%u, %#x) from main+%#llx%s, scene \"%s\": queue %s -> %s\n", kind, arg,
+                (unsigned long long)(lr - rt_module_main.base), S == tq_S() ? "" : " (not S)", sc, before, after);
+        fflush(stderr);
+    }
+}
+static void tq_gate(Cpu *c) {
+    u64 lr = c->x[30];
+    unsigned w1 = (unsigned)c->x[1], w2 = (unsigned)(c->x[2] & 1);
+    c->x[30] = lr;
+    rt_lookup(tg_orig)(c);
+    static unsigned last = 0xffffffff;
+    unsigned now = w1 << 8 | w2 << 4 | (unsigned)(c->x[0] & 1);
+    if (now != last) {
+        last = now;
+        fprintf(stderr, "[tourney] S gate 0x16a2da0 (S, %u, %u) -> %u (from main+%#llx)\n", w1, w2, (unsigned)(c->x[0] & 1), (unsigned long long)(lr - rt_module_main.base));
+        fflush(stderr);
+    }
+}
+static struct { int melee, blank, stage; } tk;
+static void tq_kick(Cpu *c, const u64 args[8], void *ctx) {
+    (void)args; (void)ctx;
+    char sc[32];
+    tq_scene(sc);
+    if (!strcmp(sc, "MeleeScene")) { tk.melee = 1; tk.blank = 0; tk.stage = 0; return; }
+    if (!tk.melee || sc[0]) { tk.blank = 0; return; }
+    if (++tk.blank < 180) return;
+    u64 base = rt_module_main.base, om = tw_rd(tw_rd(base + 0x52c4c58, 8) + 8, 8);
+    u64 S = om ? tw_rd(om + 0x88, 8) : 0, M = om ? tw_rd(om + 0x98, 8) : 0, E = om ? tw_rd(om + 0x78, 8) : 0;
+    if (!S || !M || !lua_ok(S + 0x26948, 8)) return;
+    if (tw_rd(M + 0x174, 4) || tw_rd(M + 0x128, 4) || tw_rd(M + 0x188, 1) || !tw_rd(M + 0x189, 1) || (E && tw_rd(E + 0x28, 8))) return;
+    u64 q1 = tw_rd(S + 0x26918, 8), q2 = tw_rd(S + 0x26948, 8);
+    if (tk.stage == 0) {
+        tk.stage = 1;
+        if (q1 || q2) {
+            char e[160];
+            tq_entries(S, e, sizeof e);
+            fprintf(stderr, "[tourney] kick (a): 3 s blank after the battle, the tourney manager idle; S's queues hold %s and %llu: emptied\n", e, (unsigned long long)q2);
+            if (q1) st64(S + 0x26918, 0);
+            if (q2) st64(S + 0x26948, 0);
+        } else fprintf(stderr, "[tourney] kick (a): 3 s blank after the battle, the tourney manager idle; S's queues are empty: nothing to empty\n");
+        fflush(stderr);
+        tk.blank = 0;
+        return;
+    }
+    if (tk.stage == 1) {
+        tk.stage = 2;
+        fprintf(stderr, "[tourney] kick (b): still blank 3 s later: queuing (6, 0) on S, as the waiting room did before the bracket\n");
+        fflush(stderr);
+        Cpu saved = *c;
+        c->x[0] = S; c->x[1] = 6; c->x[2] = 0;
+        c->sp = (c->sp - 0x100) & ~15ull;
+        rt_call(c, base + 0x1692ac0);
+        *c = saved;
+        tk.melee = 0;   /* (once per battle) */
+    }
+}
+static void tq_install(void) {
+    tq_orig = rt_hook_function(rt_module_main.base + 0x1692ac0, rt_native(tq_push, "online scene request (probe)"));
+    tg_orig = rt_hook_function(rt_module_main.base + 0x16a2da0, rt_native(tq_gate, "online scene gate (probe)"));
+    const char *k = getenv("SSBU_TOURNEY_KICK");
+    int kick = k && !strcmp(k, "1");
+    if (kick) frame_hook_add(FRAME_HOOK_END, 300, NULL, tq_kick, NULL);
+    fprintf(stderr, "[tourney] SSBU_TOURNEY_PROBE=1: the online scene controller's requests %s%s\n", tq_orig && tg_orig ? "are logged" : "could not all be hooked",
+            kick ? "; SSBU_TOURNEY_KICK=1: kicked after a battle" : "");
+}
 static void tourney_watch_install(void) {
     static GuestFn *const fns[4] = {tw_entry0, tw_entry1, tw_entry2, tw_entry3};
     for (int i = 0; i < 4; i++) tw_orig[i] = rt_hook_function(rt_module_main.base + tw_at[i], rt_native(fns[i], "tourney scene sequence (probe)"));
+    tq_install();
     CloseHandle(CreateThread(NULL, 0, tw_main, NULL, 0, NULL));
     fprintf(stderr, "[tourney] SSBU_TOURNEY_PROBE=1: the scene sequence and the tourney manager are watched\n");
 }
