@@ -332,6 +332,20 @@ static void nex_powers_changed(void *ctx) {   /* (under nex_lock) */
     if (ok) MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING);
 }
 static void nex_log_line(void *ctx, int level, const char *line) { (void)ctx; (void)level; if (net_log()) fprintf(stderr, "[nex] %s\n", line); }
+static NexServer *nex_enter(void);
+static void nex_leave(void);
+/* The server's clock, four times a second: without it the server ticks only when the game sends it something, and
+ * a push it has timed (the tourney's next round, 1.5 s after a status) waited for the game's next keep-alive, ~10 s
+ * (2026-12-15, run AH). */
+static DWORD WINAPI nex_pulse(LPVOID arg) {
+    (void)arg;
+    for (;;) {
+        Sleep(250);
+        nex_enter();
+        nex_leave();
+    }
+    return 0;
+}
 /* the server, under nex_lock, its clock set (NULL: none could be made) */
 static NexServer *nex_enter(void) {
     AcquireSRWLockExclusive(&nex_lock);
@@ -347,12 +361,13 @@ static NexServer *nex_enter(void) {
         if (nex_srv) nex_server_set_idle_timeout(nex_srv, 0);
         if (nex_srv) nex_powers_load(nex_srv);
         if (net_log()) fprintf(stderr, "[online] the game server is in the game (SSBU_NEX_LOCAL)\n");
+        if (nex_srv) CloseHandle(CreateThread(NULL, 0, nex_pulse, NULL, 0, NULL));
     }
     if (nex_srv) {
         static u64 ticked;
         u64 now = GetTickCount64();
         nex_server_set_now(nex_srv, (double)now / 1000.0);
-        if (now - ticked >= 1000) {
+        if (now - ticked >= 250) {
             ticked = now;
             nex_server_tick(nex_srv, (double)now / 1000.0);   /* (idle connections, old rounds) */
         }

@@ -772,6 +772,7 @@ static int ts_R(void) {
     }
     return -1;
 }
+static int ts_tree(u64 ST, char *line, size_t cap);
 static void ts_line(char *line, size_t cap) {
     u64 base = rt_module_main.base, T = ts_T;
     int n = snprintf(line, cap, "T %#llx", (unsigned long long)T);
@@ -788,17 +789,64 @@ static void ts_line(char *line, size_t cap) {
             for (unsigned i = 0; i <= d && i < 0x13; i++) n += snprintf(line + n, cap - n, "%s%d", i ? " " : "", (int)tw_rd(ST + 0x1c8 + 4 * i, 4));
             u64 h = cur < 25 ? tw_rd(ST + 0x38 + 16 * cur, 8) : 0;
             n += snprintf(line + n, cap - n, "] current %d (main+%#llx), previous %d, +0x224 %u", (int)cur, (unsigned long long)(h ? h - base : 0), (int)tw_rd(ST + 0x220, 4), (unsigned)tw_rd(ST + 0x224, 1));
+            if (cur == 17 || cur == 15) n += ts_tree(ST, line + n, cap - n);
         }
     }
     u64 B = tw_rd(tw_rd(base + 0x532f7c8, 8) + 8, 8), om = tw_rd(tw_rd(base + 0x52c4c58, 8) + 8, 8), M = om ? tw_rd(om + 0x98, 8) : 0;
     snprintf(line + n, cap - n, "; B %u/%u/%u; R %d, D %d, M +0x18a %d", B ? (unsigned)tw_rd(B + 0x69, 1) : 9, B ? (unsigned)tw_rd(B + 0x6a, 1) : 9, B ? (unsigned)tw_rd(B + 0x6b, 1) : 9,
              ts_R(), M ? (int)tw_rd(M + 0x549, 1) : -1, M ? (int)tw_rd(M + 0x18a, 1) : -1);
 }
+/* What the post-battle state 17 (main+0x23825a0) checks, read the way main+0x239acc0 reads it: the bracket tree
+ * G2 = [[main+0x5329740]+8] (+4 the rounds; round r's nodes at [G2+8+0x18r] .. [+0x10]: 16-byte shared pointers; a node:
+ * +4 its kind, +0x50 the decided slot (-1 not yet), its children's slots at +0x10 (nodes, kind != 0) or +0x38 (u32s);
+ * the players at [G2+0x80], 0x820 each: +0x810 this console's, +0x81c the pid), r = ST+0x228; and the manager's copy
+ * of the last status's matches (M+0x550, 0x40 each: +0 key, +4 next key, +8 round, +9 state, pids at +0x28). */
+static int ts_kids(u64 node, int *out, int max) {
+    int n = 0;
+    if (tw_rd(node + 4, 4)) {
+        for (u64 b = tw_rd(node + 0x10, 8), e = tw_rd(node + 0x18, 8); b && b < e && n < max; b += 16) out[n++] = (int)tw_rd(tw_rd(b, 8) + 0x50, 4);
+    } else {
+        for (u64 b = tw_rd(node + 0x38, 8), e = tw_rd(node + 0x40, 8); b && b < e && n < max; b += 4) out[n++] = (int)tw_rd(b, 4);
+    }
+    return n;
+}
+static int ts_tree(u64 ST, char *line, size_t cap) {
+    u64 base = rt_module_main.base, G2 = tw_rd(tw_rd(base + 0x5329740, 8) + 8, 8);
+    int n = snprintf(line, cap, "; r %d", ST ? (int)tw_rd(ST + 0x228, 4) : -9);
+    if (!G2) return n + snprintf(line + n, cap - n, ", no tree");
+    int rounds = (int)tw_rd(G2 + 4, 4), me = -1, np = 0;
+    for (u64 b = tw_rd(G2 + 0x80, 8), e = tw_rd(G2 + 0x88, 8), i = 0; b && b + i * 0x820 < e && i < 64; i++, np++)
+        if (me < 0 && tw_rd(b + i * 0x820 + 0x810, 1)) me = (int)i;
+    n += snprintf(line + n, cap - n, ", tree: %d rounds, %d players, this console's slot %d (pid %u)", rounds, np, me,
+                  me >= 0 ? (unsigned)tw_rd(tw_rd(G2 + 0x80, 8) + (u64)me * 0x820 + 0x81c, 4) : 0);
+    for (int r = 0; r < rounds && r < 6 && n < (int)cap - 200; r++) {
+        n += snprintf(line + n, cap - n, "; round %d:", r);
+        for (u64 b = tw_rd(G2 + 8 + 0x18 * (u64)r, 8), e = tw_rd(G2 + 0x10 + 0x18 * (u64)r, 8); b && b < e && n < (int)cap - 80; b += 16) {
+            u64 node = tw_rd(b, 8);
+            int kids[8], k = ts_kids(node, kids, 8);
+            n += snprintf(line + n, cap - n, " {kind %u, decided %d, children", (unsigned)tw_rd(node + 4, 4), (int)tw_rd(node + 0x50, 4));
+            for (int i = 0; i < k; i++) n += snprintf(line + n, cap - n, " %d", kids[i]);
+            n += snprintf(line + n, cap - n, "}");
+        }
+    }
+    u64 om = tw_rd(tw_rd(base + 0x52c4c58, 8) + 8, 8), M = om ? tw_rd(om + 0x98, 8) : 0;
+    if (M) {
+        n += snprintf(line + n, cap - n, "; status E %u, matches", (unsigned)tw_rd(M + 0x54c, 4));
+        for (u64 b = tw_rd(M + 0x550, 8), e = tw_rd(M + 0x558, 8), i = 0; b && b + i * 0x40 < e && i < 8 && n < (int)cap - 80; i++) {
+            u64 rc = b + i * 0x40;
+            n += snprintf(line + n, cap - n, " #%u->%u r%u s%u [", (unsigned)tw_rd(rc, 4), (unsigned)tw_rd(rc + 4, 4), (unsigned)tw_rd(rc + 8, 1), (unsigned)tw_rd(rc + 9, 1));
+            for (u64 q = tw_rd(rc + 0x28, 8), qe = tw_rd(rc + 0x30, 8); q && q < qe && q - tw_rd(rc + 0x28, 8) < 16; q += 4)
+                n += snprintf(line + n, cap - n, "%s%u", q == tw_rd(rc + 0x28, 8) ? "" : " ", (unsigned)tw_rd(q, 4));
+            n += snprintf(line + n, cap - n, "]");
+        }
+    }
+    return n;
+}
 static void ts_poll(Cpu *c, const u64 args[8], void *ctx) {
     (void)c; (void)args; (void)ctx;
-    static char last[1024];
+    static char last[4096];
     static u64 frame;
-    char line[1024], sc[32];
+    char line[4096], sc[32];
     frame++;
     ts_line(line, sizeof line);
     if (strcmp(line, last)) {
