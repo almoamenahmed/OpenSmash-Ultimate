@@ -472,6 +472,29 @@ static u64 tw_rd(u64 a, int n) {   /* (n bytes, little end; 0 if unmapped) */
     if (sh && kernel_read64((a & ~7ull) + 8, &w)) v = v >> sh | w << (64 - sh); else if (sh) v >>= sh;
     return n == 8 ? v : v & ((1ull << (8 * n)) - 1);
 }
+/* An object's C++ class name from its vtable's typeinfo (vtable in main: [vt-8] the typeinfo, its +8 the mangled name);
+ * "" when not an object of main's. */
+static void tw_class(u64 obj, char *out, size_t cap) {
+    u64 base = rt_module_main.base, vt = tw_rd(obj, 8), ti, nm;
+    out[0] = 0;
+    if (vt < base || vt >= base + 0x8000000 || !(ti = tw_rd(vt - 8, 8)) || ti < base || ti >= base + 0x8000000 || !(nm = tw_rd(ti + 8, 8))) return;
+    size_t i = 0;
+    for (; i + 1 < cap; i++) { char ch = (char)tw_rd(nm + i, 1); if (ch < 32 || ch > 126) break; out[i] = ch; }
+    out[i] = 0;
+}
+/* The scene manager [[main+0x523cd78]+0x20] (gpu_news.c reads the current scene at its +0x60): every object it points
+ * to in its first 0x200 bytes, by class, and the current scene's class - logged when it changes, to name the scene ""
+ * after a tourney battle and what decides the next one. */
+static void tw_scenes(char *line, size_t cap) {
+    u64 base = rt_module_main.base, x = tw_rd(tw_rd(base + 0x523cd78, 8) + 0x20, 8);
+    int n = snprintf(line, cap, "scene manager %#llx:", (unsigned long long)x);
+    for (u64 off = 0; x && off < 0x200 && n < (int)cap - 120; off += 8) {
+        char nm[96];
+        u64 o = tw_rd(x + off, 8);
+        tw_class(o, nm, sizeof nm);
+        if (nm[0]) n += snprintf(line + n, cap - n, " +%#llx %s", (unsigned long long)off, nm);
+    }
+}
 #define TW_HOOK(i) static void tw_entry##i(Cpu *c) { u64 lr = c->x[30]; \
     if (tw_obj != c->x[0]) { tw_obj = c->x[0]; fprintf(stderr, "[tourney] the scene sequence is %#llx (seen at main+%#llx)\n", (unsigned long long)tw_obj, (unsigned long long)tw_at[i]); } \
     c->x[30] = lr; rt_lookup(tw_orig[i])(c); }
@@ -499,7 +522,23 @@ static DWORD WINAPI tw_main(LPVOID arg) {
         }
         snprintf(line + n, sizeof line - n, "UI +0xf8 %#llx +0x142 %llu, busy +0x98 %llu",
                  (unsigned long long)(x ? tw_rd(x + 0xf8, 8) : 0), (unsigned long long)(x ? tw_rd(x + 0x142, 1) : 0), (unsigned long long)(g ? tw_rd(g + 0x98, 1) : 0));
-        if (strcmp(line, last) || ++quiet >= 20) {   /* (a change, or every 10 s) */
+        {   /* (the scene manager's objects, when they change) */
+            static char sc_last[2048];
+            char sc[2048];
+            tw_scenes(sc, sizeof sc);
+            if (strcmp(sc, sc_last)) { fprintf(stderr, "[tourney] scenes: %s\n", sc); fflush(stderr); strcpy(sc_last, sc); }
+            char cls[96];
+            tw_class(o, cls, sizeof cls);
+            static char seq_last[96];
+            if (strcmp(cls, seq_last)) { fprintf(stderr, "[tourney] the sequence object %#llx is now a %s\n", (unsigned long long)o, cls[0] ? cls : "(no class: freed or not an object)"); strcpy(seq_last, cls); }
+        }
+        {   /* (+0x17c and the UI's +0xf8 count frames: left out of the change test) */
+            char *a = strstr(line, ", +0x17c "), *b = a ? strstr(a, ", pending") : NULL;
+            if (a && b) memmove(a, b, strlen(b) + 1);
+            a = strstr(line, "UI +0xf8 "); b = a ? strstr(a, " +0x142") : NULL;
+            if (a && b) memmove(a + 3, b, strlen(b) + 1);
+        }
+        if (strcmp(line, last) || ++quiet >= 60) {   /* (a change, or every 30 s) */
             fprintf(stderr, "[tourney] watch: %s\n", line);
             fflush(stderr);
             strcpy(last, line);
