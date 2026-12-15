@@ -66,7 +66,9 @@
  *
  * Rollback netplay's messages (SSBU_RB_NET=relay, hle_rb_relay.c; net.h's NET_RB_PORT) are DATA (or
  * DIRECT) between the virtual port 7701 of two players, and, to a player of the lobby code outside this
- * player's room, a lobby of version 3's RB messages: "rollback messages" below. */
+ * player's room, a lobby of version 3's RB messages: "rollback messages" below. The game server's tunnel
+ * (SSBU_NEX_SERVE as a relay client / SSBU_NEX_VIA=room, hle_online.c; net.h's NET_NEX_PORT) is DATA (or DIRECT)
+ * between the virtual port 7703 of two members the same way, to its own sink. */
 #define _CRT_SECURE_NO_WARNINGS
 #define _CRT_RAND_S
 #define COBJMACROS
@@ -480,6 +482,9 @@ const char *net_lobby_code(void) { configure(); return room; }
 /* (SSBU_NEX_SERVE) hosting a private room: from the settings alone, never start() - the relay thread and start()
  * itself ask it */
 int net_hosting(void) { configure(); return configured > 0 && hosting && !net_backend; }
+/* (SSBU_NEX_SERVE / SSBU_NEX_VIA, hle_online.c's tunnel) joining someone else's relay or the lobby ("lan" and room codes
+ * too): from the settings alone, as net_hosting */
+int net_relay_client(void) { configure(); return configured > 0 && !hosting && !net_backend && relay_text[0]; }
 
 /* ---- the relay (host mode) ------------------------------------------------------------ */
 typedef struct Member { struct sockaddr_in at; u64 nonce, seen; u32 ip; char name[NAME_LEN + 1]; } Member;
@@ -1096,6 +1101,21 @@ static int rb_take(u32 src, u16 dport, const u8 *data, u32 len, volatile LONG64 
     if (len) s(src, data, len);
     return 1;
 }
+/* (net.h's NET_NEX_PORT, hle_online.c's tunnel) the same for the game server's tunnel: its own port, its own sink */
+static volatile NetNexSink nex_sink;
+static void (*volatile nex_on_start)(void);
+static volatile LONG client_up;   /* start() has started the client thread */
+void net_nex_sink(NetNexSink sink, void (*on_start)(void)) {
+    nex_sink = sink;
+    nex_on_start = on_start;
+    if (on_start && client_up) on_start();   /* (registered after start(): at once) */
+}
+static int nex_take(u32 src, u16 dport, const u8 *data, u32 len) {   /* 1: the sink's */
+    NetNexSink s = nex_sink;
+    if (!s || dport != NET_NEX_PORT) return 0;
+    if (len) s(src, data, len);
+    return 1;
+}
 void net_rb_counts(NetRbCounts *out) {
     out->out_data = rb_out_data; out->out_lobby = rb_out_lobby;
     out->in_direct = rb_in_direct; out->in_relayed = rb_in_relayed; out->in_lobby = rb_in_lobby;
@@ -1482,6 +1502,7 @@ static void direct_packet(const u8 *p, int n, const struct sockaddr_in *from) {
         ReleaseSRWLockShared(&peers_lock);
         if (ok && dport == OLD_EOS_PORT) return;
         if (ok && rb_take(src, dport, b + 12, (u32)(n - DIRECT_HEAD - 12), &rb_in_direct)) return;   /* (rollback's: the pair's secret is the proof) */
+        if (ok && nex_take(src, dport, b + 12, (u32)(n - DIRECT_HEAD - 12))) return;
         if (ok && ldn_in_network(src)) vsock_deliver(src, sport, dst, dport, b + 12, (u32)(n - DIRECT_HEAD - 12));
         else if (ok) InterlockedIncrement(&direct_not_in_room);
         return;
@@ -2952,7 +2973,8 @@ static DWORD WINAPI client_thread(LPVOID unused) {
             if (n >= 16 && joined) {
                 if (get16(buf + 14) == OLD_EOS_PORT) break;
                 if (get16(buf + 12) != NET_LDN_PORT) count_relayed_in(get32(buf + 4));
-                if (!rb_take(get32(buf + 4), get16(buf + 14), buf + 16, (u32)(n - 16), &rb_in_relayed))
+                if (!rb_take(get32(buf + 4), get16(buf + 14), buf + 16, (u32)(n - 16), &rb_in_relayed) &&
+                    !nex_take(get32(buf + 4), get16(buf + 14), buf + 16, (u32)(n - 16)))
                     vsock_deliver(get32(buf + 4), get16(buf + 12), get32(buf + 8), get16(buf + 14), buf + 16, (u32)(n - 16));
             }
             break;
@@ -3124,6 +3146,10 @@ static void start(void) {
             CloseHandle(CreateThread(NULL, 0, client_thread, NULL, 0, NULL));
             atexit(leave);
         }
+        /* (hle_online.c's tunnel: its thread; nothing here may wait for nex_lock, whose holder may wait for start()) */
+        InterlockedExchange(&client_up, 1);
+        void (*up)(void) = nex_on_start;
+        if (up) up();
     }
     InitOnceComplete(&once, 0, NULL);
 }

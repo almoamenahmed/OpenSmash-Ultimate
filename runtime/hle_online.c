@@ -22,8 +22,13 @@
  * are TCP connections to the relay's address and port ("serving the room" below), their NAT check's datagrams relay
  * DATA (net_relay.c's T_DATA hands them here; the answers go back as DATA, net_relay_deliver). The other players set
  * nothing: their games find the server at the room's address. (2026-12-15: a shared server for a real Tourney -
- * one per game never shares a gathering or a bracket.) */
+ * one per game never shares a gathering or a bracket.)
+ *
+ * SSBU_NEX_SERVE=1 on a game that joins a relay (a friend's relay on a server, the lobby) and SSBU_NEX_VIA=room on the
+ * others: the same through a relay that carries nothing but DATA between members - a tunnel in that DATA ("the tunnel"
+ * below). */
 #define _CRT_SECURE_NO_WARNINGS
+#define _CRT_RAND_S
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -56,11 +61,21 @@ typedef int SOCKET;
 #define DEFAULT_HOST "10.13.0.1"
 #define DEFAULT_PORT 60000
 
-/* SSBU_NEX_SERVE=1 on the host of a private room (net_hosting: from the settings, it starts nothing - the relay thread
- * asks this). Unset, nothing below differs from before. */
+/* (the tunnel) This game joined a private room's relay, not a lobby: settled at its first join, 0 before. A lobby
+ * carries DATA within a Local Wireless room only and net_room_members is that room (Online play forms none): the
+ * tunnel cannot work there, and the lobby's own game server is used as before. */
+static int private_room(void) {
+    static volatile LONG seen;   /* 1: a private room's relay, 2: a lobby */
+    if (!seen && (net_hosting() || net_relay_client()) && net_local_ip()) InterlockedCompareExchange(&seen, net_lobby() ? 2 : 1, 0);
+    return seen == 1;
+}
+
+/* SSBU_NEX_SERVE=1 on the host of a private room, or on a game that joined a private room's relay (serving through it:
+ * the tunnel) (net_hosting: from the settings, it starts nothing - the relay thread asks this; the relay client's case
+ * only once joined). Unset, nothing below differs from before. */
 static int nex_serve_wanted(void) {
     const char *v = getenv("SSBU_NEX_SERVE");
-    return v && *v && atoi(v) != 0 && net_hosting();
+    return v && *v && atoi(v) != 0 && (net_hosting() || (net_relay_client() && private_room()));
 }
 
 /* The game server in the game: SSBU_NEX_LOCAL=1 (tests), or the host serving its room (SSBU_NEX_SERVE): from the start,
@@ -223,6 +238,425 @@ HLE(_ZN2nn6crypto16GenerateSha1HashEPvmPKvm) {   /* (void *hash, u64 hash size, 
     memcpy(P(void, c->x[0]), h, c->x[1] < 20 ? (size_t)c->x[1] : 20);
 }
 
+/* ---- the tunnel's streams: the game server through a plain relay ------------------------------------------------
+ * (SSBU_NEX_SERVE=1 as a relay client, SSBU_NEX_VIA=room; "the tunnel" below.) A relay that is not this game carries only
+ * DATA between members' own addresses: nothing to 10.13.0.1, no TCP. So the room member that runs the game server and
+ * the others' games talk in DATA between their virtual ports NET_NEX_PORT, and each NEX stream is a reliable byte stream
+ * made here. This part is the streams alone, no sockets, no locks, no globals (its caller holds its lock; a test drives
+ * two of them against each other): packets in (tun_on_packet), timers (tun_tick), packets out through t->send, and
+ * what the owner must hear as events (tun_event).
+ *
+ * Wire (the DATA payload, big-endian): 'T', type, then
+ *   1 ANNOUNCE     u8 version 1                       the server, to each member every second
+ *   2 OPEN         u16 vport, u16 dport, u32 cid      client: every 500 ms until OPENED or RESET, 10 s at most
+ *   3 OPENED       u16 vport, u16 dport, u32 cid      server (again for a repeated OPEN)
+ *   4 SEG          key, u32 seq, 1..1200 bytes        seq: the offset of its first byte in its direction
+ *   5 ACK          key, u32 next expected [, u8 1]    the 1: "your FIN too" (an ACK alone can't tell a FIN's from a SEG's)
+ *   6 FIN          key, u32 final offset              either end; acked once everything before it came; resent 10 s
+ *   7 RESET        key                                over; no answer
+ *   8 DGRAM        u32 dst, u16 sport, u16 dport, ... client -> server, a datagram to 10.13.0.1 / x.x.255.254
+ *   9 DGRAM_BACK   u32 src, u16 sport, u16 dport, ... server -> client, its answer (dport: the client's)
+ * (key: u16 vport, u16 dport, u32 cid.) A stream is the client's vip (DATA's source, which the relay checks: the
+ * real one the game server needs), its port and the server's port, and the cid of this connection. Each direction:
+ * in order only (a later segment is dropped and the expected offset acked again), an ACK for every segment, a 64 KiB
+ * window, a retransmission timer from 250 ms doubling to 2 s, back to the first unacked byte on a timeout; nothing
+ * acked for 30 s with bytes out, or 16 MiB not taken: RESET. An open stream's ends each send an ACK every 5 s (a
+ * keep-alive, on the wall clock: the game's own pings are on its clock, far behind in a slow rollback fight), and a
+ * stream that heard nothing of its peer for 60 s is over (RESET): a peer that lost its end of it unheard (a relay
+ * outage, its RESET lost) leaves no stream behind - in the game server, no login. No SACK, no congestion control: NEX
+ * is a few KiB a second. */
+#define TUN_SEG 1200
+#define TUN_WINDOW (64u << 10)
+#define TUN_BUF_MAX (16u << 20)
+#define TUN_RTO_MS 250
+#define TUN_RTO_MAX_MS 2000
+#define TUN_STALL_MS 30000
+#define TUN_OPEN_EVERY_MS 500
+#define TUN_OPEN_MS 10000
+#define TUN_FIND_MS 5000         /* a client's new stream waits this long for a server's ANNOUNCE */
+#define TUN_FIN_EVERY_MS 500
+#define TUN_FIN_MS 10000
+#define TUN_HEARD_MS 5000        /* a server not announced for this long is gone */
+#define TUN_ALIVE_MS 5000        /* an open stream's keep-alive (an ACK) at least this often */
+#define TUN_SILENT_MS 60000      /* an open stream that heard nothing of its peer for this long is over */
+#define TUN_CONNS 32             /* streams at once (two a game: 60000 and 60001) */
+#define TUN_SERVERS 8
+#define TUN_RESETS_PER_S 20      /* RESETs to strangers' packets (a peer that lost its stream keeps sending) */
+enum { TT_ANNOUNCE = 1, TT_OPEN, TT_OPENED, TT_SEG, TT_ACK, TT_FIN, TT_RESET, TT_DGRAM, TT_DGRAM_BACK };
+enum { TC_FREE, TC_OPENING, TC_ACCEPTING, TC_OPEN };
+enum { TE_OPENED = 1, TE_ACCEPT, TE_DATA, TE_EOF, TE_END };
+
+typedef struct TunConn {
+    int state;
+    int owned;               /* its owner (a game's stream, or the game server's) holds it: it hears its events */
+    int accepted;            /* (server) the owner opened it in the game server */
+    const char *end;         /* over: an END for its owner, then freed (why) */
+    u32 peer, cid;           /* the other end's vip (on a client: the server's, from its first OPEN; 0 none yet) */
+    u16 vport, dport;        /* the client's port, the server's port */
+    u64 born, open_at, open_sent;
+    u64 heard_at, alive_at;  /* the peer's last packet of this stream; this end's last packet of it */
+    int told_opened, told_accept, told_eof;
+    /* sending: the bytes from offset acked on, at sb + sb_head */
+    u8 *sb;
+    u32 sb_head, sb_len, sb_cap;
+    u32 acked, next, hi;     /* hi: the furthest sent (next goes back to acked on a timeout) */
+    u32 rto, retrans;
+    u64 rto_at, progress_at;
+    int fin;                 /* its owner let go: FIN once everything is sent, freed once acked (or TUN_FIN_MS) */
+    u64 fin_since, fin_sent;
+    /* receiving */
+    u32 expected;
+    u8 *rx;                  /* in order, not taken by the owner yet */
+    u32 rx_len, rx_cap;
+    int eof;                 /* the peer's FIN came, everything before it too */
+} TunConn;
+
+typedef struct Tun {
+    TunConn c[TUN_CONNS];
+    int server;              /* this end accepts OPENs */
+    void (*send)(void *ctx, u32 to, const u8 *pkt, u32 len);
+    void *ctx;
+    u32 peer;                /* (client) the server: the lowest vip announced within TUN_HEARD_MS, 0 none */
+    struct { u32 vip; u64 at; } heard[TUN_SERVERS];
+    u64 resets_at;
+    int resets;
+} Tun;
+
+typedef struct TunEvent {
+    int kind, k;
+    u32 peer, cid;
+    u16 vport, dport;
+    u8 *data;                /* TE_DATA: the owner frees it */
+    u32 len;
+    const char *why;         /* TE_END */
+    int accepted;            /* TE_END: it was open in the game server */
+    u32 retrans;
+} TunEvent;
+
+static void tun_put16(u8 *p, u32 v) { p[0] = (u8)(v >> 8); p[1] = (u8)v; }
+static void tun_put32(u8 *p, u32 v) { p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)v; }
+static u16 tun_get16(const u8 *p) { return (u16)(p[0] << 8 | p[1]); }
+static u32 tun_get32(const u8 *p) { return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
+static int tun_after(u32 a, u32 b) { return (i32)(a - b) > 0; }   /* (offsets wrap after 4 GiB) */
+
+static int tun_live(const TunConn *c) { return c->state != TC_FREE && !c->end; }
+static void tun_free(TunConn *c) { free(c->sb); free(c->rx); memset(c, 0, sizeof *c); }
+
+static void tun_key(u8 *p, int type, u16 vport, u16 dport, u32 cid) {
+    p[0] = 'T'; p[1] = (u8)type;
+    tun_put16(p + 2, vport); tun_put16(p + 4, dport); tun_put32(p + 6, cid);
+}
+static void tun_ctl(Tun *t, const TunConn *c, int type) {   /* OPEN, OPENED, RESET */
+    u8 p[10];
+    tun_key(p, type, c->vport, c->dport, c->cid);
+    if (t->send && c->peer) t->send(t->ctx, c->peer, p, sizeof p);
+}
+static void tun_ctl32(Tun *t, const TunConn *c, int type, u32 v, int fin) {   /* ACK, FIN */
+    u8 p[15];
+    tun_key(p, type, c->vport, c->dport, c->cid);
+    tun_put32(p + 10, v);
+    p[14] = 1;
+    if (t->send && c->peer) t->send(t->ctx, c->peer, p, fin ? 15u : 14u);
+}
+static void tun_reset_to(Tun *t, u32 to, u16 vport, u16 dport, u32 cid, u64 now) {   /* (a stranger's packet) */
+    if (now - t->resets_at >= 1000) { t->resets_at = now; t->resets = 0; }
+    if (t->resets++ >= TUN_RESETS_PER_S || !t->send) return;
+    u8 p[10];
+    tun_key(p, TT_RESET, vport, dport, cid);
+    t->send(t->ctx, to, p, sizeof p);
+}
+
+/* Over: RESET to the peer (reset), and an END for its owner - or gone now, with none. */
+static void tun_end(Tun *t, TunConn *c, const char *why, int reset) {
+    if (reset && (c->state != TC_OPENING || c->open_sent)) tun_ctl(t, c, TT_RESET);
+    if (!c->owned) { tun_free(c); return; }
+    c->end = why;
+}
+
+static int tun_slot(Tun *t) {
+    for (int k = 0; k < TUN_CONNS; k++)
+        if (t->c[k].state == TC_FREE) return k;
+    return -1;
+}
+
+/* (owner) A client's new stream: OPEN goes once a server is known. Its index, -1 none free. */
+static int tun_open(Tun *t, u16 vport, u16 dport, u32 cid, u64 now) {
+    int k = tun_slot(t);
+    if (k < 0) return -1;
+    TunConn *c = &t->c[k];
+    memset(c, 0, sizeof *c);
+    c->state = TC_OPENING;
+    c->owned = 1;
+    c->vport = vport; c->dport = dport; c->cid = cid;
+    c->born = now;
+    c->rto = TUN_RTO_MS;
+    return k;
+}
+
+/* (owner) A live stream it holds by its key and cid (peer 0: any peer), -1 none. */
+static int tun_lookup(const Tun *t, u32 peer, u16 vport, u16 dport, u32 cid) {
+    for (int k = 0; k < TUN_CONNS; k++) {
+        const TunConn *c = &t->c[k];
+        if (tun_live(c) && c->owned && (!peer || c->peer == peer) && c->vport == vport && c->dport == dport && c->cid == cid) return k;
+    }
+    return -1;
+}
+
+/* (owner, server) The open stream of a key, whatever its cid: the game server's output goes there. -1 none. */
+static int tun_find_open(const Tun *t, u32 peer, u16 vport, u16 dport) {
+    for (int k = 0; k < TUN_CONNS; k++) {
+        const TunConn *c = &t->c[k];
+        if (tun_live(c) && c->owned && c->state == TC_OPEN && !c->fin && c->peer == peer && c->vport == vport && c->dport == dport) return k;
+    }
+    return -1;
+}
+
+/* (owner) n bytes to send. 0: not taken - not open, or past TUN_BUF_MAX (the peer does not read: RESET, END). */
+static int tun_write(Tun *t, int k, const u8 *data, u64 n) {
+    TunConn *c = &t->c[k];
+    if (!tun_live(c) || !c->owned || c->fin) return 0;
+    if (c->sb_len + n > TUN_BUF_MAX) { tun_end(t, c, "16 MiB not taken: the other end does not read", 1); return 0; }
+    if (c->sb_head + c->sb_len + n > c->sb_cap) {
+        if (c->sb_head) { memmove(c->sb, c->sb + c->sb_head, c->sb_len); c->sb_head = 0; }
+        if (c->sb_len + n > c->sb_cap) {
+            u32 cap = c->sb_cap ? c->sb_cap : 16384;
+            while (cap < c->sb_len + n) cap *= 2;
+            u8 *b = realloc(c->sb, cap);
+            if (!b) { tun_end(t, c, "out of memory", 1); return 0; }
+            c->sb = b;
+            c->sb_cap = cap;
+        }
+    }
+    memcpy(c->sb + c->sb_head + c->sb_len, data, (size_t)n);
+    c->sb_len += (u32)n;
+    return 1;
+}
+
+/* (owner) It lets go: what it wrote still goes, then FIN (an unopened one: RESET). No events for it any more. */
+static void tun_close(Tun *t, int k, u64 now) {
+    TunConn *c = &t->c[k];
+    if (c->state == TC_FREE) return;
+    c->owned = 0;
+    free(c->rx); c->rx = NULL; c->rx_len = c->rx_cap = 0;
+    if (c->end) { tun_free(c); return; }
+    if (c->state != TC_OPEN) { tun_end(t, c, NULL, 1); return; }
+    if (!c->fin) { c->fin = 1; c->fin_since = now; }
+}
+/* (owner) Over at once: RESET (reset) and gone. */
+static void tun_drop(Tun *t, int k, int reset) {
+    TunConn *c = &t->c[k];
+    if (c->state == TC_FREE) return;
+    c->owned = 0;
+    if (reset && !c->end) tun_end(t, c, NULL, 1);
+    else tun_free(c);
+}
+/* (owner, server) Its answer to TE_ACCEPT: OPENED, or RESET and gone. */
+static void tun_accept(Tun *t, int k, int ok) {
+    TunConn *c = &t->c[k];
+    if (c->state != TC_ACCEPTING || c->end) return;
+    if (!ok) { tun_drop(t, k, 1); return; }
+    c->state = TC_OPEN;
+    c->accepted = 1;
+    tun_ctl(t, c, TT_OPENED);
+}
+/* (owner, server) vip left the room: its streams end (no RESET: nobody there). How many the owner held. */
+static int tun_peer_gone(Tun *t, u32 vip) {
+    int n = 0;
+    for (int k = 0; k < TUN_CONNS; k++) {
+        TunConn *c = &t->c[k];
+        if (!tun_live(c) || c->peer != vip) continue;
+        n += c->owned;
+        tun_end(t, c, "the player left the room", 0);
+    }
+    return n;
+}
+/* (client) An ANNOUNCE from vip. */
+static void tun_heard(Tun *t, u32 vip, u64 now) {
+    int k = 0;
+    for (int i = 0; i < TUN_SERVERS; i++) {
+        if (t->heard[i].vip == vip) { k = i; break; }
+        if (t->heard[i].at < t->heard[k].at) k = i;
+    }
+    t->heard[k].vip = vip;
+    t->heard[k].at = now;
+}
+
+/* A packet from src (DATA's verified source). 1: a stream's (OPEN..RESET), 0: another kind or not the tunnel's. */
+static int tun_on_packet(Tun *t, u32 src, const u8 *p, u32 n, u64 now) {
+    if (n < 10 || p[0] != 'T' || p[1] < TT_OPEN || p[1] > TT_RESET) return 0;
+    int type = p[1];
+    u16 vport = tun_get16(p + 2), dport = tun_get16(p + 4);
+    u32 cid = tun_get32(p + 6);
+    TunConn *c = NULL, *other = NULL;
+    for (int k = 0; k < TUN_CONNS; k++) {
+        TunConn *q = &t->c[k];
+        if (!tun_live(q) || !q->peer || q->peer != src || q->vport != vport || q->dport != dport) continue;
+        if (q->cid == cid) c = q;
+        else other = q;
+    }
+    if (c) c->heard_at = now;
+    switch (type) {
+    case TT_OPEN:
+        if (!t->server) return 1;
+        if (c) {   /* (our OPENED was lost) */
+            if (c->state == TC_OPEN && c->owned) tun_ctl(t, c, TT_OPENED);
+            return 1;
+        }
+        if (other) tun_end(t, other, "the client opened it again", 0);   /* (its owner closes it in the game server first) */
+        int k = tun_slot(t);
+        if (k < 0) { tun_reset_to(t, src, vport, dport, cid, now); return 1; }
+        c = &t->c[k];
+        memset(c, 0, sizeof *c);
+        c->state = TC_ACCEPTING;
+        c->owned = 1;
+        c->peer = src; c->vport = vport; c->dport = dport; c->cid = cid;
+        c->born = c->heard_at = now;
+        c->rto = TUN_RTO_MS;
+        return 1;
+    case TT_OPENED:
+        if (t->server) return 1;
+        if (!c) { tun_reset_to(t, src, vport, dport, cid, now); return 1; }   /* (one it gave up: the server's goes too) */
+        if (c->state == TC_OPENING) { c->state = TC_OPEN; c->progress_at = now; }
+        return 1;
+    case TT_SEG: {
+        if (n < 15 || n > 14 + TUN_SEG) return 1;
+        if (!c) { tun_reset_to(t, src, vport, dport, cid, now); return 1; }
+        if (c->state != TC_OPEN) return 1;
+        u32 seq = tun_get32(p + 10), len = n - 14;
+        if (seq == c->expected && !c->eof) {
+            if (c->owned) {
+                if (c->rx_len + len > TUN_BUF_MAX) { tun_end(t, c, "16 MiB not taken: its owner does not read", 1); return 1; }
+                if (c->rx_len + len > c->rx_cap) {
+                    u32 cap = c->rx_cap ? c->rx_cap : 16384;
+                    while (cap < c->rx_len + len) cap *= 2;
+                    u8 *b = realloc(c->rx, cap);
+                    if (!b) { tun_end(t, c, "out of memory", 1); return 1; }
+                    c->rx = b;
+                    c->rx_cap = cap;
+                }
+                memcpy(c->rx + c->rx_len, p + 14, len);
+                c->rx_len += len;
+            }   /* (its owner let go: taken and dropped, so that the other end's sending ends) */
+            c->expected += len;
+        }
+        tun_ctl32(t, c, TT_ACK, c->expected, 0);   /* (every segment: the next one wanted) */
+        return 1;
+    }
+    case TT_ACK: {
+        if (n < 14) return 1;
+        if (!c) { tun_reset_to(t, src, vport, dport, cid, now); return 1; }
+        u32 a = tun_get32(p + 10);
+        if (tun_after(a, c->acked) && !tun_after(a, c->hi)) {
+            u32 drop = a - c->acked;
+            c->sb_head += drop;
+            c->sb_len -= drop;
+            c->acked = a;
+            if (!c->sb_len) c->sb_head = 0;
+            if (tun_after(a, c->next)) c->next = a;
+            c->rto = TUN_RTO_MS;
+            c->progress_at = now;
+            c->rto_at = c->acked != c->hi ? now + c->rto : 0;
+        }
+        if (n >= 15 && p[14] == 1 && c->fin && c->fin_sent && !c->sb_len && a == c->acked) tun_free(c);   /* (our FIN came) */
+        return 1;
+    }
+    case TT_FIN: {
+        if (n < 14) return 1;
+        if (!c) { tun_reset_to(t, src, vport, dport, cid, now); return 1; }
+        if (c->state != TC_OPEN) return 1;
+        u32 final = tun_get32(p + 10);
+        int all = final == c->expected;
+        if (all) c->eof = 1;
+        tun_ctl32(t, c, TT_ACK, c->expected, all);
+        return 1;
+    }
+    case TT_RESET:
+        if (c) tun_end(t, c, c->state == TC_OPENING ? "refused by the server" : "reset by the other end", 0);
+        return 1;
+    }
+    return 1;
+}
+
+/* Timers: OPENs, segments within the window, timeouts, FINs; on a client, which server. */
+static void tun_tick(Tun *t, u64 now) {
+    if (!t->server) {
+        u32 best = 0;
+        for (int i = 0; i < TUN_SERVERS; i++)
+            if (t->heard[i].vip && now - t->heard[i].at <= TUN_HEARD_MS && (!best || t->heard[i].vip < best)) best = t->heard[i].vip;
+        t->peer = best;
+    }
+    u8 seg[14 + TUN_SEG];
+    for (int k = 0; k < TUN_CONNS; k++) {
+        TunConn *c = &t->c[k];
+        if (!tun_live(c)) continue;
+        if (c->state == TC_OPENING) {
+            if (!c->peer) {
+                if (t->peer) c->peer = t->peer;
+                else if (now - c->born >= TUN_FIND_MS) { tun_end(t, c, "no game server announced in the room", 0); continue; }
+                else continue;
+            }
+            if (!c->open_at) c->open_at = now;
+            if (now - c->open_at >= TUN_OPEN_MS) { tun_end(t, c, "the game server did not answer", 1); continue; }
+            if (!c->open_sent || now - c->open_sent >= TUN_OPEN_EVERY_MS) { tun_ctl(t, c, TT_OPEN); c->open_sent = now; }
+            continue;
+        }
+        if (c->state != TC_OPEN) continue;
+        if (now - c->heard_at >= TUN_SILENT_MS) { tun_end(t, c, "nothing heard for 60 s", 1); continue; }
+        if (!c->alive_at) c->alive_at = now;   /* (opened just now) */
+        if (now - c->alive_at >= TUN_ALIVE_MS) { tun_ctl32(t, c, TT_ACK, c->expected, 0); c->alive_at = now; }   /* (keep-alive) */
+        if (c->fin && c->fin_sent && !c->sb_len && now - c->fin_since >= TUN_FIN_MS) { tun_end(t, c, NULL, 1); continue; }   /* (FIN unacked: RESET) */
+        if (c->acked != c->hi && c->rto_at && now >= c->rto_at) {
+            if (now - c->progress_at >= TUN_STALL_MS) { tun_end(t, c, "nothing acked for 30 s", 1); continue; }
+            c->next = c->acked;   /* (go back: everything from the first unacked byte again) */
+            c->retrans++;
+            c->rto = c->rto * 2 > TUN_RTO_MAX_MS ? TUN_RTO_MAX_MS : c->rto * 2;
+            c->rto_at = now + c->rto;
+        }
+        u32 total = c->acked + c->sb_len;
+        while (c->next != total && c->next - c->acked < TUN_WINDOW) {
+            u32 len = total - c->next < TUN_SEG ? total - c->next : TUN_SEG;
+            tun_key(seg, TT_SEG, c->vport, c->dport, c->cid);
+            tun_put32(seg + 10, c->next);
+            memcpy(seg + 14, c->sb + c->sb_head + (c->next - c->acked), len);
+            if (c->acked == c->hi) { c->progress_at = now; c->rto_at = now + c->rto; }   /* (the first byte out: the clocks start) */
+            if (t->send && c->peer) t->send(t->ctx, c->peer, seg, 14 + len);
+            c->next += len;
+            if (tun_after(c->next, c->hi)) c->hi = c->next;
+        }
+        if (c->fin && c->next == total && (!c->fin_sent || now - c->fin_sent >= TUN_FIN_EVERY_MS)) {
+            if (!c->fin_sent || c->sb_len) c->fin_since = now;   /* (TUN_FIN_MS from once only the FIN is unacked: the bytes take long) */
+            tun_ctl32(t, c, TT_FIN, total, 0);
+            c->fin_sent = now;
+        }
+    }
+}
+
+/* The next thing its owner must hear (1), in order: a stream's OPENED, bytes, end of bytes, END (then freed) - every
+ * END before any ACCEPT, so that a stream opened again is closed in the game server before it opens there again. */
+static int tun_event(Tun *t, TunEvent *e) {
+    for (int pass = 0; pass < 2; pass++)
+        for (int k = 0; k < TUN_CONNS; k++) {
+            TunConn *c = &t->c[k];
+            if (c->state == TC_FREE || !c->owned) continue;
+            memset(e, 0, sizeof *e);
+            e->k = k; e->peer = c->peer; e->cid = c->cid; e->vport = c->vport; e->dport = c->dport;
+            e->accepted = c->accepted; e->retrans = c->retrans;
+            if (pass == 1) {
+                if (c->state == TC_ACCEPTING && !c->end && !c->told_accept) { c->told_accept = 1; e->kind = TE_ACCEPT; return 1; }
+                continue;
+            }
+            if (c->state == TC_OPEN && !c->told_opened && !t->server) { c->told_opened = 1; e->kind = TE_OPENED; return 1; }
+            if (c->rx_len) {
+                e->kind = TE_DATA; e->data = c->rx; e->len = c->rx_len;
+                c->rx = NULL; c->rx_len = c->rx_cap = 0;
+                return 1;
+            }
+            if (c->eof && !c->told_eof) { c->told_eof = 1; e->kind = TE_EOF; return 1; }
+            if (c->end) { e->kind = TE_END; e->why = c->end; tun_free(c); return 1; }
+        }
+    return 0;
+}
+
 /* ---- NEX's stream sockets ---------------------------------------------------------
  * A stream socket connected to the online server is a TCP connection to the lobby
  * (SSBU_NET_RELAY's host, same port number as its UDP), which starts with "SSBUNEX1", this
@@ -247,6 +681,8 @@ typedef struct Stream {
     u64 taken, sent, resend;   /* (resend < sent after a load: the game sends again what it had sent; left out while it matches) */
     u8 *hist, *shist;
     int local;               /* to the game server in the game (nex_local) */
+    int tunnel;              /* through the tunnel (SSBU_NEX_VIA=room): its stream there is tcid's */
+    u32 tcid;
 } Stream;
 #define STREAMS 16
 static Stream streams[STREAMS];
@@ -288,6 +724,11 @@ static NexServer *nex_srv;
 static int nex_woke;
 static volatile int serving;   /* (SSBU_NEX_SERVE) the room's games' TCP listener is up: online_serve_start */
 static int serve_queue(u32 ip, u16 port, u16 sport, const u8 *data, size_t n);
+enum { TUN_MODE_NONE, TUN_MODE_SERVER, TUN_MODE_CLIENT };
+static volatile LONG tunnel_mode;   /* (the tunnel) serving through the relay, or reaching such a server; set by its thread */
+static int tunnel_queue(u32 ip, u16 port, u16 sport, const u8 *data, size_t n);
+static void tunnel_dgram_back(u32 ip, u16 port, u32 src_ip, u16 sport, const u8 *data, size_t n);
+static int tunnel_dgram(u32 src_ip, u16 sport, u32 dst, u16 dport, const void *data, u32 len);
 static void nex_stream_out(void *ctx, u32 ip, u16 port, u16 sport, const u8 *data, size_t n) {
     (void)ctx;
     int found = 0;
@@ -311,12 +752,14 @@ static void nex_stream_out(void *ctx, u32 ip, u16 port, u16 sport, const u8 *dat
         break;
     }
     ReleaseSRWLockExclusive(&stream_lock);
+    if (!found && tunnel_mode == TUN_MODE_SERVER && tunnel_queue(ip, port, sport, data, n)) return;   /* (a member's, through the relay) */
     if (!found && serving) serve_queue(ip, port, sport, data, n);   /* (another game of the room's: its TCP connection) */
 }
 static void nex_datagram_out(void *ctx, u32 ip, u16 port, u32 src_ip, u16 sport, const u8 *data, size_t n) {
     (void)ctx;
     /* (serving the room) to another member's address: relay DATA to its game; to this game's own, its sockets, as before */
     if (serving && ip != net_local_ip() && net_relay_deliver(src_ip, sport, ip, port, data, (u32)n)) return;
+    if (tunnel_mode == TUN_MODE_SERVER && ip != net_local_ip()) { tunnel_dgram_back(ip, port, src_ip, sport, data, n); return; }
     vsock_deliver(src_ip, sport, ip, port, data, (u32)n);
 }
 static const char *nex_part_of(void *ctx, u32 ip) {   /* (who may meet: game build, lobby code, simulation version, mods) */
@@ -385,6 +828,7 @@ static NexServer *nex_enter(void) {
         if (nex_srv) nex_server_set_idle_timeout(nex_srv, 0);
         if (nex_srv) nex_powers_load(nex_srv);
         if (net_log()) fprintf(stderr, "[online] the game server is in the game (%s)\n", serving ? "SSBU_NEX_SERVE: serving the room"
+                                                                              : nex_serve_wanted() && !net_hosting() ? "SSBU_NEX_SERVE: serving the room through its relay"
                                                                               : nex_serve_wanted() ? "SSBU_NEX_SERVE, but not serving the room: no TCP listener"
                                                                               : "SSBU_NEX_LOCAL");
         if (nex_srv) CloseHandle(CreateThread(NULL, 0, nex_pulse, NULL, 0, NULL));
@@ -411,7 +855,8 @@ static void nex_leave(void) {
 int online_nex_datagram(u32 src_ip, u16 sport, u32 dst, u16 dport, const void *data, u32 len) {
     if ((dst & 0xFFFF) != 0x0001 && (dst & 0xFFFF) != 0xFFFE) return 0;   /* (every datagram of the game comes here: the rest at once) */
     u32 server = online_ip();
-    if (!server || (dst != server && dst != ((server & 0xFFFF0000u) | 0xFFFE)) || !nex_local()) return 0;
+    if (!server || (dst != server && dst != ((server & 0xFFFF0000u) | 0xFFFE))) return 0;
+    if (!nex_local()) return tunnel_dgram(src_ip, sport, dst, dport, data, len);   /* (SSBU_NEX_VIA=room: to the server member) */
     NexServer *s = nex_enter();
     if (s) nex_datagram(s, src_ip, sport, dport, dst == server ? NEX_HOST : NEX_NAT_SECOND, data, len);
     nex_leave();
@@ -727,7 +1172,7 @@ static DWORD WINAPI serve_accept(LPVOID arg) {
  * room. Nothing here takes nex_lock: start() is still running, and a thread under nex_lock may be waiting for it
  * (net_local_ip). The server itself is made by the first nex_enter, this game's or a member's. */
 static void online_serve_start(u16 port, const char *bind_ip) {
-    if (serving || !nex_serve_wanted()) return;
+    if (serving || !nex_serve_wanted() || !net_hosting()) return;
     SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
@@ -796,9 +1241,357 @@ static int serve_datagram(u32 src_ip, u16 sport, u32 dst, u16 dport, const void 
 }
 
 /* (before main: the relay calls these from start() on) */
+static void tunnel_sink(u32 src, const void *data, u32 len);
+static void tunnel_start(void);
 __attribute__((constructor)) static void serve_register(void) {
     static const NetServeHooks hooks = {online_serve_start, serve_datagram, online_serve_drop};
     net_relay_serve(&hooks);
+    /* (the tunnel: only with one of its variables; its thread works out whether it applies, and lets go if not) */
+    const char *serve = getenv("SSBU_NEX_SERVE"), *via = getenv("SSBU_NEX_VIA");
+    if ((serve && *serve && atoi(serve) != 0) || (via && !strcmp(via, "room"))) net_nex_sink(tunnel_sink, tunnel_start);
+}
+
+/* ---- the tunnel: serving through a plain relay, and reaching such a server -------------------------------------------
+ * SSBU_NEX_SERVE=1 on a game that joins a relay (not hosting): this game runs the game server (nex_local, as the host
+ * serving its room does) and serves it to the room's other members through the tunnel ("serving through the relay"):
+ * it announces itself to each member every second, takes their OPENs into nex_stream_open, their bytes into
+ * nex_stream_bytes, their datagrams to the server's addresses into nex_datagram, and sends back the server's output
+ * (nex_stream_out) and datagrams (nex_datagram_out, DGRAM_BACK). A member that leaves the room (net_room_members, once
+ * a second) has its streams closed in the server: there is no idle timeout (nex_enter), a ghost login otherwise.
+ * SSBU_NEX_VIA=room on the others (an opt-in: unset, their games go to the relay's address as before): their streams to
+ * the server's address go through the tunnel to the lowest member announcing one, their datagrams to it (and to
+ * x.x.255.254) as DGRAM. Neither set, or SSBU_NEX_SERVE while hosting: nothing here runs.
+ * One thread does it all (tunnel_thread): the netplay client's thread only queues what comes (tunnel_sink). Locks:
+ * nex_lock, then tunnel_lock, then tq_lock - never another way; the thread, serving, takes nex_lock first for each
+ * round. stream_lock is never held with tunnel_lock (one is let go before the other is taken). */
+#define TQ_N 512                 /* packets waiting for the thread */
+#define TQ_BYTES 1500            /* (a SEG is 1214; a datagram bigger than an MTU is not the NAT check's) */
+static void tunnel_send(void *ctx, u32 to, const u8 *pkt, u32 len) {
+    (void)ctx;
+    net_send(net_local_ip(), NET_NEX_PORT, to, NET_NEX_PORT, pkt, len);
+}
+static Tun tun = {.send = tunnel_send};   /* tunnel_lock */
+static SRWLOCK tunnel_lock = SRWLOCK_INIT;
+static volatile u32 tunnel_server;      /* (client) tun.peer, read without the lock */
+static volatile LONG tunnel_started;
+typedef struct TunPacket { u32 src, len; u8 data[TQ_BYTES]; } TunPacket;
+static TunPacket tq[TQ_N];
+static unsigned tq_head, tq_tail;
+static int tq_poke;
+static long long tq_dropped;
+static SRWLOCK tq_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE tq_wake = CONDITION_VARIABLE_INIT;
+
+/* SSBU_NEX_VIA=room: this game's streams to the server go through the tunnel (never with the server in the game). */
+static int via_room(void) {
+    static int asked = -1;
+    if (asked < 0) {
+        const char *v = getenv("SSBU_NEX_VIA");
+        asked = v && !strcmp(v, "room");
+    }
+    return asked && private_room() && !nex_local();
+}
+/* SSBU_NEX_SERVE=1 on a relay client: serving through the relay (hosting, the TCP listener serves instead). */
+static int room_serving(void) { return nex_serve_wanted() && !net_hosting(); }
+
+static void tunnel_poke(void) {
+    AcquireSRWLockExclusive(&tq_lock);
+    tq_poke = 1;
+    WakeAllConditionVariable(&tq_wake);
+    ReleaseSRWLockExclusive(&tq_lock);
+}
+
+/* (the netplay client's thread, net_relay.c's nex_take) A packet to NET_NEX_PORT: queued for the thread, nothing more
+ * (a server answer to this game's datagram goes to its socket at once, as the relay's DATA would). */
+static void tunnel_sink(u32 src, const void *data, u32 len) {
+    const u8 *p = data;
+    if (len < 3 || p[0] != 'T') return;
+    if (p[1] == TT_DGRAM_BACK) {
+        if (tunnel_mode == TUN_MODE_CLIENT && len >= 10 && src && src == tunnel_server)
+            vsock_deliver(tun_get32(p + 2), tun_get16(p + 6), net_local_ip(), tun_get16(p + 8), p + 10, len - 10);
+        return;
+    }
+    AcquireSRWLockExclusive(&tq_lock);
+    if (len <= TQ_BYTES && tq_tail - tq_head < TQ_N) {
+        TunPacket *q = &tq[tq_tail++ % TQ_N];
+        q->src = src;
+        q->len = len;
+        memcpy(q->data, p, len);
+        WakeAllConditionVariable(&tq_wake);
+    } else tq_dropped++;
+    ReleaseSRWLockExclusive(&tq_lock);
+}
+
+/* (nex_stream_out, under nex_lock) The server's output for a member's tunnel stream: 1 if there is one. */
+static int tunnel_queue(u32 ip, u16 port, u16 sport, const u8 *data, size_t n) {
+    AcquireSRWLockExclusive(&tunnel_lock);
+    int k = tun_find_open(&tun, ip, port, sport);
+    if (k >= 0) tun_write(&tun, k, data, n);   /* (16 MiB not taken: RESET, and an END closes it in the server) */
+    ReleaseSRWLockExclusive(&tunnel_lock);
+    if (k >= 0) tunnel_poke();
+    return k >= 0;
+}
+
+/* (nex_datagram_out, under nex_lock) The server's answer to a member's datagram: from src_ip:sport (10.13.0.1 or
+ * 10.13.255.254) to ip:port, as DGRAM_BACK - a plain relay takes DATA from this game's own address only. */
+static void tunnel_dgram_back(u32 ip, u16 port, u32 src_ip, u16 sport, const u8 *data, size_t n) {
+    if (n + 10 > 65000) return;
+    u8 stack[1600], *b = n + 10 <= sizeof stack ? stack : malloc(n + 10);
+    if (!b) return;
+    b[0] = 'T'; b[1] = TT_DGRAM_BACK;
+    tun_put32(b + 2, src_ip); tun_put16(b + 6, sport); tun_put16(b + 8, port);
+    memcpy(b + 10, data, n);
+    net_send(net_local_ip(), NET_NEX_PORT, ip, NET_NEX_PORT, b, (u32)(n + 10));
+    if (b != stack) free(b);
+}
+
+/* (online_nex_datagram, a client) A datagram to the server's addresses: DGRAM to the server member. 0: none known. */
+static int tunnel_dgram(u32 src_ip, u16 sport, u32 dst, u16 dport, const void *data, u32 len) {
+    u32 server = tunnel_server;
+    if (tunnel_mode != TUN_MODE_CLIENT || !server || len + 10 > 65000) return 0;
+    u8 stack[1600], *b = len + 10 <= sizeof stack ? stack : malloc(len + 10);
+    if (!b) return 0;
+    b[0] = 'T'; b[1] = TT_DGRAM;
+    tun_put32(b + 2, dst); tun_put16(b + 6, sport); tun_put16(b + 8, dport);
+    memcpy(b + 10, data, len);
+    net_send(src_ip, NET_NEX_PORT, server, NET_NEX_PORT, b, len + 10);
+    if (b != stack) free(b);
+    return 1;
+}
+
+static u32 tunnel_cid(void) {
+    static volatile LONG count;
+    unsigned int r = 0;
+    rand_s(&r);
+    return (u32)r ^ (u32)InterlockedIncrement(&count) * 2654435761u ^ (u32)GetTickCount64();
+}
+
+/* (serving, the thread, under nex_lock) One packet from a member. */
+static void tunnel_packet(NexServer *ns, const TunPacket *q, u64 now) {
+    const u8 *p = q->data;
+    if (q->len < 3 || p[0] != 'T' || !q->src) return;
+    if (tunnel_mode == TUN_MODE_SERVER && p[1] == TT_DGRAM) {   /* (mirrors online_nex_datagram) */
+        if (q->len < 10 || !ns || q->src == net_local_ip()) return;
+        u32 dst = tun_get32(p + 2), server = online_ip();
+        u32 to = !server ? 0 : dst == server ? NEX_HOST : dst == ((server & 0xFFFF0000u) | 0xFFFE) ? NEX_NAT_SECOND : 0;
+        if (to) nex_datagram(ns, q->src, tun_get16(p + 6), tun_get16(p + 8), to, p + 10, q->len - 10);
+        return;
+    }
+    if (tunnel_mode == TUN_MODE_CLIENT && p[1] == TT_ANNOUNCE) {
+        if (p[2] == 1) {
+            AcquireSRWLockExclusive(&tunnel_lock);
+            tun_heard(&tun, q->src, now);
+            ReleaseSRWLockExclusive(&tunnel_lock);
+        }
+        return;
+    }
+    AcquireSRWLockExclusive(&tunnel_lock);
+    tun_on_packet(&tun, q->src, p, q->len, now);
+    ReleaseSRWLockExclusive(&tunnel_lock);
+}
+
+/* (serving, the thread, under nex_lock) What the streams' owner - the game server - must hear. */
+static void tunnel_server_event(NexServer *ns, const TunEvent *e) {
+    char who[16];
+    ip_text(who, e->peer);
+    int k, ok;
+    switch (e->kind) {
+    case TE_ACCEPT:
+        ok = ns && e->peer != net_local_ip() && nex_stream_open(ns, e->peer, e->vport, e->dport);
+        AcquireSRWLockExclusive(&tunnel_lock);
+        k = tun_lookup(&tun, e->peer, e->vport, e->dport, e->cid);
+        if (k >= 0) tun_accept(&tun, k, ok);
+        ReleaseSRWLockExclusive(&tunnel_lock);
+        if (k < 0 && ok) { ok = 0; nex_stream_closed(ns, e->peer, e->vport, e->dport); }   /* (cannot be: only this thread frees it) */
+        fprintf(stderr, "[nex-tunnel] stream from %s:%u to port %u %s\n", who, e->vport, e->dport,
+                ok ? "opened" : !ns ? "refused: no game server" : "refused: the server holds that stream already");
+        break;
+    case TE_DATA:
+        ok = ns && nex_stream_bytes(ns, e->peer, e->vport, e->dport, e->data, e->len);
+        if (ok) break;
+        if (ns) nex_stream_closed(ns, e->peer, e->vport, e->dport);
+        AcquireSRWLockExclusive(&tunnel_lock);
+        if ((k = tun_lookup(&tun, e->peer, e->vport, e->dport, e->cid)) >= 0) tun_drop(&tun, k, 1);
+        ReleaseSRWLockExclusive(&tunnel_lock);
+        fprintf(stderr, "[nex-tunnel] stream from %s:%u to port %u reset: not NEX\n", who, e->vport, e->dport);
+        break;
+    case TE_EOF:   /* (the member's game closed it) */
+        if (ns) nex_stream_closed(ns, e->peer, e->vport, e->dport);
+        AcquireSRWLockExclusive(&tunnel_lock);
+        if ((k = tun_lookup(&tun, e->peer, e->vport, e->dport, e->cid)) >= 0) tun_drop(&tun, k, 0);
+        ReleaseSRWLockExclusive(&tunnel_lock);
+        fprintf(stderr, "[nex-tunnel] stream from %s:%u to port %u closed by its game (%u resent)\n", who, e->vport, e->dport, e->retrans);
+        break;
+    case TE_END:
+        if (e->accepted && ns) nex_stream_closed(ns, e->peer, e->vport, e->dport);   /* (the others of its gathering are told) */
+        fprintf(stderr, "[nex-tunnel] stream from %s:%u to port %u closed: %s (%u resent)\n", who, e->vport, e->dport, e->why, e->retrans);
+        break;
+    }
+}
+
+/* (a client, the thread) What this game's streams must hear. */
+static void tunnel_client_event(const TunEvent *e) {
+    AcquireSRWLockExclusive(&stream_lock);
+    Stream *st = NULL;
+    for (int i = 0; i < STREAMS && !st; i++)
+        if (streams[i].fd && streams[i].tunnel && streams[i].tcid == e->cid && streams[i].vport == e->vport && streams[i].dport == e->dport) st = &streams[i];
+    i32 fd = st ? st->fd : 0;
+    int over = 0;
+    if (st) switch (e->kind) {
+    case TE_OPENED:
+        if (st->state == S_CONNECTING) st->state = S_OPEN;
+        break;
+    case TE_DATA:
+        if (st->eof) break;
+        if (st->len + e->len > (16u << 20)) { st->eof = 1; over = 1; break; }   /* (a game that does not read: as nex_stream_out) */
+        if (st->len + e->len > st->cap) {
+            u32 cap = st->cap ? st->cap : 65536;
+            while (cap < st->len + e->len) cap *= 2;
+            u8 *b = realloc(st->buf, cap);
+            if (!b) { st->eof = 1; over = 1; break; }
+            st->buf = b;
+            st->cap = cap;
+        }
+        memcpy(st->buf + st->len, e->data, e->len);
+        st->len += e->len;
+        break;
+    case TE_EOF:
+        st->eof = 1;
+        break;
+    case TE_END:
+        if (st->state == S_CONNECTING) { st->state = S_FAILED; st->err = E_CONNREFUSED_; }
+        else st->eof = 1;
+        break;
+    }
+    ReleaseSRWLockExclusive(&stream_lock);
+    if (st) changed();
+    if ((!st && e->kind != TE_END) || over) {   /* (its stream is gone, or cannot take more: the tunnel's goes too) */
+        AcquireSRWLockExclusive(&tunnel_lock);
+        int k = tun_lookup(&tun, 0, e->vport, e->dport, e->cid);
+        if (k >= 0 && over) tun_drop(&tun, k, 1);
+        else if (k >= 0) tun_close(&tun, k, GetTickCount64());   /* (online_stream_close between its two locks: what it
+                                                                    wrote still goes, then FIN, as it would have) */
+        ReleaseSRWLockExclusive(&tunnel_lock);
+    }
+    char who[16];
+    ip_text(who, e->peer);
+    if (e->kind == TE_OPENED && fd) fprintf(stderr, "[nex-tunnel] stream %d to port %u: open, through %s\n", fd, e->dport, who);
+    if (e->kind == TE_EOF && fd) fprintf(stderr, "[nex-tunnel] stream %d to port %u: the game server closed it (%u resent)\n", fd, e->dport, e->retrans);
+    if (e->kind == TE_END) fprintf(stderr, "[nex-tunnel] stream %d to port %u: %s (%u resent)\n", fd, e->dport, e->why, e->retrans);
+    if (over) fprintf(stderr, "[nex-tunnel] stream %d to port %u: the game does not read: reset\n", fd, e->dport);
+}
+
+static void tunnel_events(NexServer *ns, int mode) {
+    for (;;) {
+        TunEvent e;
+        AcquireSRWLockExclusive(&tunnel_lock);
+        int got = tun_event(&tun, &e);
+        ReleaseSRWLockExclusive(&tunnel_lock);
+        if (!got) break;
+        if (mode == TUN_MODE_SERVER) tunnel_server_event(ns, &e);
+        else tunnel_client_event(&e);
+        free(e.data);
+    }
+}
+
+/* (serving, the thread, under nex_lock) Each second: ANNOUNCE to each member (unicast: a lobby carries no broadcast to
+ * every one), and the streams of members no longer in the room closed. */
+static void tunnel_members(void) {
+    u32 m[64], me = net_local_ip();
+    int n = net_room_members(m, 64);
+    static const u8 announce[3] = {'T', TT_ANNOUNCE, 1};
+    for (int i = 0; i < n; i++)
+        if (m[i] != me) net_send(me, NET_NEX_PORT, m[i], NET_NEX_PORT, announce, sizeof announce);
+    net_send(me, NET_NEX_PORT, NET_BROADCAST, NET_NEX_PORT, announce, sizeof announce);   /* (also to the room: a member
+                                                                                         whose MEMBERS was lost) */
+    if (n <= 0) return;   /* (not joined just now: nobody is taken for gone) */
+    u32 gone[TUN_CONNS];
+    int ngone = 0;
+    AcquireSRWLockExclusive(&tunnel_lock);
+    for (int k = 0; k < TUN_CONNS; k++) {
+        TunConn *c = &tun.c[k];
+        if (!tun_live(c)) continue;
+        int in = 0, seen = 0;
+        for (int i = 0; i < n && !in; i++) in = m[i] == c->peer;
+        for (int i = 0; i < ngone && !seen; i++) seen = gone[i] == c->peer;
+        if (!in && !seen) gone[ngone++] = c->peer;
+    }
+    int closed[TUN_CONNS];
+    for (int i = 0; i < ngone; i++) closed[i] = tun_peer_gone(&tun, gone[i]);
+    ReleaseSRWLockExclusive(&tunnel_lock);
+    for (int i = 0; i < ngone; i++) {
+        char who[16];
+        ip_text(who, gone[i]);
+        fprintf(stderr, "[nex-tunnel] %s left the room: %d stream%s closed\n", who, closed[i], closed[i] == 1 ? "" : "s");
+    }
+}
+
+static DWORD WINAPI tunnel_thread(LPVOID arg) {
+    (void)arg;
+    /* (here, not in tunnel_start: nex_local may start the network, and tunnel_start runs inside start(); once joined:
+     * a lobby or a private room's relay, private_room) */
+    while (!net_local_ip()) Sleep(100);
+    int mode = room_serving() ? TUN_MODE_SERVER : via_room() ? TUN_MODE_CLIENT : TUN_MODE_NONE;
+    if (mode == TUN_MODE_NONE) {   /* (SSBU_NEX_SERVE while hosting, or a lobby: port NET_NEX_PORT as before) */
+        if (!net_hosting() && !private_room())   /* (what a player who set one of them needs to know) */
+            fprintf(stderr, "[nex-tunnel] off: the relay is a lobby, not a private room's relay (SSBU_NEX_SERVE / SSBU_NEX_VIA work in private rooms only)\n");
+        net_nex_sink(NULL, NULL);
+        return 0;
+    }
+    AcquireSRWLockExclusive(&tunnel_lock);
+    tun.server = mode == TUN_MODE_SERVER;
+    ReleaseSRWLockExclusive(&tunnel_lock);
+    InterlockedExchange(&tunnel_mode, mode);
+    fprintf(stderr, mode == TUN_MODE_SERVER ? "[nex-tunnel] SSBU_NEX_SERVE: serving the game server to the room through its relay (virtual port %u)\n"
+                                            : "[nex-tunnel] SSBU_NEX_VIA=room: the game server is the room member that announces one (virtual port %u)\n",
+            NET_NEX_PORT);
+    static TunPacket batch[TQ_N];
+    u64 each_second = 0;
+    long long dropped_told = 0;
+    u32 server_was = 0;
+    for (;;) {
+        AcquireSRWLockExclusive(&tq_lock);
+        if (tq_head == tq_tail && !tq_poke) SleepConditionVariableSRW(&tq_wake, &tq_lock, 20, 0);
+        int n = 0;
+        while (tq_head != tq_tail) batch[n++] = tq[tq_head++ % TQ_N];
+        tq_poke = 0;
+        long long dropped = tq_dropped;
+        ReleaseSRWLockExclusive(&tq_lock);
+        u64 now = GetTickCount64();
+        NexServer *ns = mode == TUN_MODE_SERVER ? nex_enter() : NULL;   /* (nex_lock first: the lock order) */
+        for (int i = 0; i < n; i++) tunnel_packet(ns, &batch[i], now);
+        tunnel_events(ns, mode);   /* (the server's answers to these, queued by nex_stream_out, go out just below) */
+        if (mode == TUN_MODE_SERVER && now - each_second >= 1000) { each_second = now; tunnel_members(); }
+        AcquireSRWLockExclusive(&tunnel_lock);
+        tun_tick(&tun, now);
+        u32 server = tun.peer;
+        ReleaseSRWLockExclusive(&tunnel_lock);
+        tunnel_events(ns, mode);
+        if (mode == TUN_MODE_SERVER) nex_leave();
+        if (mode == TUN_MODE_CLIENT && server != server_was) {
+            char a[16], b[16];
+            ip_text(a, server);
+            ip_text(b, server_was);
+            if (!server) fprintf(stderr, "[nex-tunnel] the room's game server at %s announces itself no more\n", b);
+            else if (!server_was) fprintf(stderr, "[nex-tunnel] the room's game server is at %s\n", a);
+            else fprintf(stderr, "[nex-tunnel] the room's game server is now at %s (was %s)\n", a, b);
+            server_was = server;
+            tunnel_server = server;
+        }
+        if (dropped != dropped_told && net_log()) {
+            fprintf(stderr, "[nex-tunnel] %lld packets dropped: the thread fell behind\n", dropped - dropped_told);
+            dropped_told = dropped;
+        }
+    }
+    return 0;
+}
+
+/* (net_relay.c's start(), the client just up) The tunnel's thread, once. Nothing else here: start() is running. */
+static void tunnel_start(void) {
+    if (InterlockedCompareExchange(&tunnel_started, 1, 0) != 0) return;
+    HANDLE t = CreateThread(NULL, 0, tunnel_thread, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+    else { InterlockedExchange(&tunnel_started, 0); fprintf(stderr, "[nex-tunnel] no thread for the tunnel\n"); }
 }
 
 /* The lobby's real address: host[:port], from SSBU_NET_RELAY or online_server.txt (net_relay.c). */
@@ -924,7 +1717,7 @@ int online_stream_connect(i32 fd, u32 ip, u16 port, u32 my_ip, u16 my_port, int 
     u32 server = online_ip();
     if (!server || ip != server) return E_CONNREFUSED_;   /* (no other stream reaches anything) */
     if (net_unreachable() || !my_ip) return E_CONNREFUSED_;   /* (the lobby is gone: Online is too) */
-    int local = nex_local();
+    int local = nex_local(), via = !local && via_room();
     NexServer *ns = local ? nex_enter() : NULL;   /* (before stream_lock: the lock order) */
     if (local && !ns) { nex_leave(); return E_CONNREFUSED_; }
     AcquireSRWLockExclusive(&stream_lock);
@@ -964,10 +1757,25 @@ int online_stream_connect(i32 fd, u32 ip, u16 port, u32 my_ip, u16 my_port, int 
         changed();
         return nonblock ? E_INPROGRESS_ : 0;
     }
-    ReleaseSRWLockExclusive(&stream_lock);
-    HANDLE t = CreateThread(NULL, 0, stream_thread, st, 0, NULL);
-    if (!t) { online_stream_close(fd); return E_CONNREFUSED_; }
-    CloseHandle(t);
+    if (via) {   /* (SSBU_NEX_VIA=room: the tunnel's thread opens it with the server member; OPENED or not, it says) */
+        u32 cid = tunnel_cid();
+        st->tunnel = 1;
+        st->tcid = cid;
+        ReleaseSRWLockExclusive(&stream_lock);
+        tunnel_start();   /* (started with the network already; this is in case) */
+        if (!tunnel_started) { online_stream_close(fd); return E_CONNREFUSED_; }   /* (no thread: nothing would answer) */
+        AcquireSRWLockExclusive(&tunnel_lock);
+        int k = tun_open(&tun, my_port, port, cid, GetTickCount64());
+        ReleaseSRWLockExclusive(&tunnel_lock);
+        if (k < 0) { fprintf(stderr, "[nex-tunnel] stream %d to port %u: too many streams\n", fd, port); online_stream_close(fd); return E_CONNREFUSED_; }
+        tunnel_poke();
+        if (net_log()) fprintf(stderr, "[online] stream %d to port %u: through the tunnel\n", fd, port);
+    } else {
+        ReleaseSRWLockExclusive(&stream_lock);
+        HANDLE t = CreateThread(NULL, 0, stream_thread, st, 0, NULL);
+        if (!t) { online_stream_close(fd); return E_CONNREFUSED_; }
+        CloseHandle(t);
+    }
     if (nonblock) return E_INPROGRESS_;
     AcquireSRWLockExclusive(&stream_lock);
     while (st->fd == fd && st->state == S_CONNECTING) SleepConditionVariableSRW(&stream_change, &stream_lock, INFINITE, 0);
@@ -986,8 +1794,8 @@ i64 online_stream_send(i32 fd, const void *data, u64 len, int nonblock) {
     }
     i64 r = !st ? -E_NOTCONN_ : st->state == S_CONNECTING ? -E_AGAIN_ : st->state != S_OPEN || st->eof ? -E_PIPE_ : 0;
     SOCKET s = st && !r ? st->s : INVALID_SOCKET;
-    int local = st && !r && st->local;
-    u32 vip = st ? st->vip : 0;
+    int local = st && !r && st->local, tunnel = st && !r && st->tunnel;
+    u32 vip = st ? st->vip : 0, tcid = st ? st->tcid : 0;
     u16 vport = st ? st->vport : 0, dport = st ? st->dport : 0;
     const char *p = data;
     u64 left = len;
@@ -1019,6 +1827,22 @@ i64 online_stream_send(i32 fd, const void *data, u64 len, int nonblock) {
             changed();
         }
         if (net_log() > 1) fprintf(stderr, "[online] stream %d: sent %llu bytes to the game server in the game\n", fd, (unsigned long long)len);
+        return (i64)len;
+    }
+    if (tunnel) {   /* (queued for the tunnel's thread, which sends it in order) */
+        AcquireSRWLockExclusive(&tunnel_lock);
+        int k = tun_lookup(&tun, 0, vport, dport, tcid);
+        int ok = k >= 0 && tun_write(&tun, k, (const u8 *)p, left);
+        ReleaseSRWLockExclusive(&tunnel_lock);
+        tunnel_poke();
+        if (!ok) {   /* (its stream there is over, or 16 MiB not taken: RESET) */
+            AcquireSRWLockExclusive(&stream_lock);
+            if ((st = stream_of(fd)) != NULL) st->eof = 1;
+            ReleaseSRWLockExclusive(&stream_lock);
+            changed();
+            return -E_PIPE_;
+        }
+        if (net_log() > 1) fprintf(stderr, "[online] stream %d: sent %llu bytes through the tunnel\n", fd, (unsigned long long)len);
         return (i64)len;
     }
     while (left) {   /* (the host socket blocks: everything goes, in order) */
@@ -1085,8 +1909,8 @@ void online_stream_close(i32 fd) {
     AcquireSRWLockExclusive(&stream_lock);
     Stream *st = stream_of(fd);
     SOCKET s = INVALID_SOCKET;
-    int local = st && st->local;
-    u32 vip = st ? st->vip : 0;
+    int local = st && st->local, tunnel = st && st->tunnel;
+    u32 vip = st ? st->vip : 0, tcid = st ? st->tcid : 0;
     u16 vport = st ? st->vport : 0, dport = st ? st->dport : 0;
     if (st) {
         s = st->s;
@@ -1095,6 +1919,13 @@ void online_stream_close(i32 fd) {
     }
     ReleaseSRWLockExclusive(&stream_lock);
     if (s != INVALID_SOCKET) { shutdown(s, SD_BOTH); closesocket(s); }
+    if (tunnel) {   /* (what it sent still goes, then FIN; nothing waits for it) */
+        AcquireSRWLockExclusive(&tunnel_lock);
+        int k = tun_lookup(&tun, 0, vport, dport, tcid);
+        if (k >= 0) tun_close(&tun, k, GetTickCount64());
+        ReleaseSRWLockExclusive(&tunnel_lock);
+        if (k >= 0) tunnel_poke();
+    }
     if (local) {   /* (the server's connections from it go: the others of its gathering are told) */
         NexServer *ns = nex_enter();
         if (ns) nex_stream_closed(ns, vip, vport, dport);

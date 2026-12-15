@@ -156,6 +156,7 @@ typedef struct NetServeHooks {
 } NetServeHooks;
 void net_relay_serve(const NetServeHooks *hooks);
 int net_hosting(void);                           /* hosting a private room (settings only: never starts the network) */
+int net_relay_client(void);                      /* joining a relay or lobby, not hosting (settings only, as net_hosting) */
 int net_relay_member_ok(u32 vip, u32 peer_ip);   /* vip is a member of the hosted room, at peer_ip (host order) */
 int net_relay_deliver(u32 src_ip, u16 sport, u32 dst_ip, u16 dport, const void *data, u32 len);   /* 0: no member */
 /* (hle_net.c) ms since the address ip last sent this player a datagram (vsock_deliver), 1e12: never */
@@ -189,6 +190,15 @@ void net_rb_send(u32 dst_ip, const void *data, u32 len);   /* dst 0: every playe
 /* This player's room, itself included, lowest address first: a private room's members, or this
  * player and the players of its Local Wireless room in the lobby. 0 until joined. */
 int net_room_members(u32 *out, int max);
+
+/* ---- the game server through a plain relay (SSBU_NEX_SERVE=1 as a relay client, SSBU_NEX_VIA=room; hle_online.c) --
+ * A room member's in-game NEX server reaches the others' games through a tunnel in DATA between the virtual port
+ * NET_NEX_PORT of two members (a relay that is not this game carries nothing to 10.13.0.1). As NET_RB_PORT: with a
+ * sink set, those datagrams go to it (the client's thread), never to the game's sockets; with none, as before.
+ * on_start runs once the client is up (start()), or at once if it already is: it may only start a thread. */
+#define NET_NEX_PORT 7703
+typedef void (*NetNexSink)(u32 src_ip, const void *data, u32 len);
+void net_nex_sink(NetNexSink sink, void (*on_start)(void));
 /* The players this game's sockets sent datagrams to lately (hle_net.c notes each one; the lobby's
  * own addresses left out): in the game's Online mode, the players of its match (Pia talks to them
  * straight). Most recent first, those of the last `within_ms` only. */
