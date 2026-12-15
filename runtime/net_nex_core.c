@@ -1442,7 +1442,8 @@ static const char *t201_status(NexOut *out) {
  *     a state pushed early is kept and spoils the next poll;
  *   - method 14 {tourney id (param1), match key, b, u64}: b the winner's pid (b the player: won; SSBU_T201_RESULT=win|lose forces it). Lost,
  *     or won the final: C 3 ("over"), D the next round, pushed. */
-static struct { int on, rounds, players, cur, over, mine, push_state, repush; double push_at; uint32_t pid[32], list[32][2]; int len[32]; } t201_br;
+static struct { int on, rounds, players, cur, over, mine, push_state, repush; double push_at; uint32_t pid[32], list[32][2]; int len[32];
+                int lag, lag_cur, lag_mine; uint32_t lag_list[32][2]; int lag_len[32]; } t201_br;   /* (lag: see t201_bracket_result) */
 static int t201_round_of(int key) { int d = 0; while (key >> (d + 1)) d++; return t201_br.rounds - 1 - d; }
 static void t201_bracket_start(NexServer *s) {
     memset(&t201_br, 0, sizeof t201_br);
@@ -1480,6 +1481,19 @@ static void t201_bracket_result(NexServer *s, const uint8_t *b, size_t n) {
     int won = force && !strcmp(force, "win") ? 1 : force && !strcmp(force, "lose") ? 0 : win == (uint32_t)t201_me.pid;
     int r = t201_round_of(t201_br.mine);
     unsigned long end_after = t201_env("SSBU_T201_END_AFTER", 0);   /* (a test: the tourney over after this many rounds played, won or not) */
+    /* The order after a result (the default; SSBU_T201_PUSHFIRST=1: the push first, as before). The game's tourney manager
+     * (main+0x16c3c00, idle) moves on when the round its status gave (M+0x549) is below the round the last 201000 push
+     * gave (stored at the component's +0x13c), and pushes its poll state then; its post-battle poll (state 11, the status
+     * handler main+0x16c5200) takes a status whose round equals the pushed one as "nothing new". Runs U-AF: the push
+     * (1, r+1) 2 s after the result, then the post-battle status D r+1: equal, the manager idle, the tourney sequence
+     * never told, a blank scene for good. So now: the first status after a result is the bracket as it stood (D r, the
+     * player's match r), and the push (1, r+1) goes 1.5 s after it - the same order as round 0 (status D 0 from the
+     * push (1, 0) on a manager at D 255). */
+    int pushfirst = getenv("SSBU_T201_PUSHFIRST") && !strcmp(getenv("SSBU_T201_PUSHFIRST"), "1");
+    if (!pushfirst && won) {
+        t201_br.lag = 1; t201_br.lag_cur = t201_br.cur; t201_br.lag_mine = t201_br.mine;
+        memcpy(t201_br.lag_list, t201_br.list, sizeof t201_br.list); memcpy(t201_br.lag_len, t201_br.len, sizeof t201_br.len);
+    }
     if (!won || t201_br.mine == 1 || (end_after && (unsigned long)r + 1 >= end_after)) {
         t201_br.over = 1; t201_br.cur = r + 1;
         nex_log(s, 1, "201 bracket: round %d %s (winner pid %u%s): the tourney is over; status C 3, D %d", r, !won ? "lost" : t201_br.mine == 1 ? "won, the final" : "won (SSBU_T201_END_AFTER: ended here)",
@@ -1496,6 +1510,12 @@ static void t201_bracket_result(NexServer *s, const uint8_t *b, size_t n) {
         nex_log(s, 1, "201 bracket: round %d won (winner pid %u%s): round %d, match %d against pid %u", r, win,
                 force && *force ? ", SSBU_T201_RESULT" : "", t201_br.cur, t201_br.mine, t201_br.list[t201_br.mine][1]);
     }
+    if (t201_br.lag && !t201_br.over) {   /* (the push after the next status: t201_answer) */
+        t201_br.push_at = 0; t201_br.repush = 0;
+        nex_log(s, 1, "201 bracket: the next status gives the bracket as it stood (D %d); the push (1, %d) follows it (SSBU_T201_PUSHFIRST=1: before it)", t201_br.lag_cur, t201_br.cur);
+        return;
+    }
+    t201_br.lag = 0;
     t201_br.push_state = t201_br.cur; t201_br.push_at = s->now + 2;
     t201_br.repush = 1;   /* (and once more after the next status: see t201_answer) */
 }
@@ -1646,7 +1666,19 @@ static uint32_t t201_answer(NexServer *s, NexConn *c, NexIn *in, NexOut *out, un
             no_u32(out, 1);   /* (the game's callbacks take 0 from 13 and 14 as an error) */
             how = "u32 1";
         } else if (method == 12) {
-            how = t201_br.on ? t201_bracket_status(out) : t201_status(out);
+            if (t201_br.on && t201_br.lag) {   /* (the first status after a result: the bracket as it stood, then the push) */
+                int cur = t201_br.cur, mine = t201_br.mine, len[32];
+                uint32_t list[32][2];
+                memcpy(list, t201_br.list, sizeof list); memcpy(len, t201_br.len, sizeof len);
+                t201_br.cur = t201_br.lag_cur; t201_br.mine = t201_br.lag_mine;
+                memcpy(t201_br.list, t201_br.lag_list, sizeof list); memcpy(t201_br.len, t201_br.lag_len, sizeof len);
+                how = t201_bracket_status(out);
+                t201_br.cur = cur; t201_br.mine = mine;
+                memcpy(t201_br.list, list, sizeof list); memcpy(t201_br.len, len, sizeof len);
+                t201_br.lag = 0;
+                t201_br.push_state = t201_br.cur; t201_br.push_at = s->now + 1.5;
+                t201_br.repush = 0;
+            } else how = t201_br.on ? t201_bracket_status(out) : t201_status(out);
             if (t201_br.on && t201_br.repush && t201_br.push_at <= 0) {
                 /* (after a result: the round's push again, 1.5 s after the status that follows it - if the game took
                  * the first one before its post-battle poll it is a no-op; if it missed it, this clears its wait) */

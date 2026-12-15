@@ -737,6 +737,82 @@ static void tq_poll(Cpu *c, const u64 args[8], void *ctx) {
         fflush(stderr);
     }
 }
+/* The tourney sequence scene T (OnlineMeleeTournamentSequenceScene: vtable main+0x50b94b8, created by main+0x22d6fd0)
+ * and its 25-state machine ST = [T+0xe8] (stack of u32 at +0x1c8, top index +0x214, current +0x218, frames +0x21c,
+ * previous +0x220, state i's update at +0x38+16*i). T is caught at its per-frame entries (main+0x22defb0, the base
+ * slot 5 of every sequence; main+0x2387c70, T's slot 12); main+0x22e0470 (slot 18, run when T has no child) counted;
+ * main+0x17f4bb0 (a scene change message) logged with its caller. At each frame end, a line when anything changes: T's
+ * +0xe0/+0xe1/+0xe4, its child (C = [T+0x78]: +0x60, +0x30, +0x38; [[T+0x70]+0x10]), ST's stack and state, the gate
+ * bytes B = [[main+0x532f7c8]+8] +0x69/+0x6a/+0x6b, and the round the last push gave (R, the tourney component's
+ * +0x13c: table [main+0x533a0b8], 8 entries of 0x18, key 0x6f04cf59f) against the manager's D (M+0x549). */
+static u64 ts_T, ts5_orig, ts12_orig, ts18_orig, tsm_orig;
+static volatile long ts5_n, ts12_n, ts18_n;
+static void ts_catch(u64 x0) { if (tw_rd(x0, 8) == rt_module_main.base + 0x50b94b8 && ts_T != x0) { ts_T = x0; fprintf(stderr, "[tourney] the tourney sequence scene T is %#llx\n", (unsigned long long)x0); fflush(stderr); } }
+static void ts5_hook(Cpu *c) { u64 lr = c->x[30]; ts_catch(c->x[0]); if (c->x[0] == ts_T) ts5_n++; c->x[30] = lr; rt_lookup(ts5_orig)(c); }
+static void ts12_hook(Cpu *c) { u64 lr = c->x[30]; ts_catch(c->x[0]); ts12_n++; c->x[30] = lr; rt_lookup(ts12_orig)(c); }
+static void ts18_hook(Cpu *c) { u64 lr = c->x[30]; if (c->x[0] == ts_T) ts18_n++; c->x[30] = lr; rt_lookup(ts18_orig)(c); }
+static void tsm_hook(Cpu *c) {
+    u64 lr = c->x[30];
+    static volatile long lines;
+    if (lines++ < 60) {
+        char sc[32];
+        tq_scene(sc);
+        fprintf(stderr, "[tourney] scene change message 0x17f4bb0 (x0 %#llx, x1 %#llx, x2 %#llx) from main+%#llx, scene \"%s\"\n", (unsigned long long)c->x[0],
+                (unsigned long long)c->x[1], (unsigned long long)c->x[2], (unsigned long long)(lr - rt_module_main.base), sc);
+        fflush(stderr);
+    }
+    c->x[30] = lr;
+    rt_lookup(tsm_orig)(c);
+}
+static int ts_R(void) {
+    u64 t = tw_rd(rt_module_main.base + 0x533a0b8, 8);
+    for (int i = 0; t && i < 8; i++) {
+        u64 e = t + 0x18 * (u64)i;
+        if ((tw_rd(e, 8) & 0xffffffffffull) == 0x6f04cf59full) { u64 o = tw_rd(tw_rd(e + 8, 8) + 0x10, 8); return o ? (int)tw_rd(o + 0x13c, 1) : -2; }
+    }
+    return -1;
+}
+static void ts_line(char *line, size_t cap) {
+    u64 base = rt_module_main.base, T = ts_T;
+    int n = snprintf(line, cap, "T %#llx", (unsigned long long)T);
+    if (T && tw_rd(T, 8) == base + 0x50b94b8) {
+        u64 C = tw_rd(T + 0x78, 8), ch = C ? tw_rd(C + 0x60, 8) : 0, ST = tw_rd(T + 0xe8, 8);
+        u64 chv = ch ? tw_rd(ch, 8) : 0;
+        n += snprintf(line + n, cap - n, ": +0xe0 %u +0xe1 %u +0xe4 %d; child %#llx (vt %s%#llx), C+0x30 %#llx C+0x38 %#llx, [[T+0x70]+0x10] %#llx",
+                      (unsigned)tw_rd(T + 0xe0, 1), (unsigned)tw_rd(T + 0xe1, 1), (int)tw_rd(T + 0xe4, 4), (unsigned long long)ch,
+                      chv >= base && chv < base + 0x8000000 ? "main+" : "", (unsigned long long)(chv >= base && chv < base + 0x8000000 ? chv - base : chv),
+                      (unsigned long long)(C ? tw_rd(C + 0x30, 8) : 0), (unsigned long long)(C ? tw_rd(C + 0x38, 8) : 0), (unsigned long long)tw_rd(tw_rd(T + 0x70, 8) + 0x10, 8));
+        if (ST) {
+            unsigned d = (unsigned)tw_rd(ST + 0x214, 4), cur = (unsigned)tw_rd(ST + 0x218, 4);
+            n += snprintf(line + n, cap - n, "; states [");
+            for (unsigned i = 0; i <= d && i < 0x13; i++) n += snprintf(line + n, cap - n, "%s%d", i ? " " : "", (int)tw_rd(ST + 0x1c8 + 4 * i, 4));
+            u64 h = cur < 25 ? tw_rd(ST + 0x38 + 16 * cur, 8) : 0;
+            n += snprintf(line + n, cap - n, "] current %d (main+%#llx), previous %d, +0x224 %u", (int)cur, (unsigned long long)(h ? h - base : 0), (int)tw_rd(ST + 0x220, 4), (unsigned)tw_rd(ST + 0x224, 1));
+        }
+    }
+    u64 B = tw_rd(tw_rd(base + 0x532f7c8, 8) + 8, 8), om = tw_rd(tw_rd(base + 0x52c4c58, 8) + 8, 8), M = om ? tw_rd(om + 0x98, 8) : 0;
+    snprintf(line + n, cap - n, "; B %u/%u/%u; R %d, D %d, M +0x18a %d", B ? (unsigned)tw_rd(B + 0x69, 1) : 9, B ? (unsigned)tw_rd(B + 0x6a, 1) : 9, B ? (unsigned)tw_rd(B + 0x6b, 1) : 9,
+             ts_R(), M ? (int)tw_rd(M + 0x549, 1) : -1, M ? (int)tw_rd(M + 0x18a, 1) : -1);
+}
+static void ts_poll(Cpu *c, const u64 args[8], void *ctx) {
+    (void)c; (void)args; (void)ctx;
+    static char last[1024];
+    static u64 frame;
+    char line[1024], sc[32];
+    frame++;
+    ts_line(line, sizeof line);
+    if (strcmp(line, last)) {
+        tq_scene(sc);
+        fprintf(stderr, "[tourney] seq (frame %llu, scene \"%s\"): %s\n", (unsigned long long)frame, sc, line);
+        fflush(stderr);
+        strcpy(last, line);
+    }
+    if (frame % 60 == 0) {
+        tq_scene(sc);
+        if (!sc[0]) { fprintf(stderr, "[tourney] seq calls in the last second (blank scene): slot 5 %ld, slot 12 %ld, slot 18 %ld\n", ts5_n, ts12_n, ts18_n); fflush(stderr); }
+        ts5_n = ts12_n = ts18_n = 0;
+    }
+}
 static struct { int melee, blank, stage; } tk;
 static void tq_kick(Cpu *c, const u64 args[8], void *ctx) {
     (void)args; (void)ctx;
@@ -794,6 +870,13 @@ static void tq_install(void) {
     tr_orig = rt_hook_function(rt_module_main.base + 0x1555090, rt_native(tr_hook, "waiting-room step (probe)"));
     tu_orig = rt_hook_function(rt_module_main.base + 0x16a20e0, rt_native(tu_hook, "online scene update (probe)"));
     frame_hook_add(FRAME_HOOK_END, 299, NULL, tq_poll, NULL);
+    ts5_orig = rt_hook_function(rt_module_main.base + 0x22defb0, rt_native(ts5_hook, "sequence slot 5 (probe)"));
+    ts12_orig = rt_hook_function(rt_module_main.base + 0x2387c70, rt_native(ts12_hook, "tourney sequence slot 12 (probe)"));
+    ts18_orig = rt_hook_function(rt_module_main.base + 0x22e0470, rt_native(ts18_hook, "sequence slot 18 (probe)"));
+    tsm_orig = rt_hook_function(rt_module_main.base + 0x17f4bb0, rt_native(tsm_hook, "scene change message (probe)"));
+    frame_hook_add(FRAME_HOOK_END, 298, NULL, ts_poll, NULL);
+    fprintf(stderr, "[tourney] SSBU_TOURNEY_PROBE=1: the tourney sequence watched; hooks: slot 5 %s, slot 12 %s, slot 18 %s, scene change %s\n",
+            ts5_orig ? "ok" : "failed", ts12_orig ? "ok" : "failed", ts18_orig ? "ok" : "failed", tsm_orig ? "ok" : "failed");
     fprintf(stderr, "[tourney] SSBU_TOURNEY_PROBE=1: S's queue drain watched; hooks: scene command %s, erase %s, waiting-room step %s, S update %s\n",
             tc_orig ? "ok" : "failed", te_orig ? "ok" : "failed", tr_orig ? "ok" : "failed", tu_orig ? "ok" : "failed");
     const char *k = getenv("SSBU_TOURNEY_KICK");
