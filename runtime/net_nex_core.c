@@ -1443,7 +1443,7 @@ static const char *t201_status(NexOut *out) {
  *   - method 14 {tourney id (param1), match key, b, u64}: b the winner's pid (b the player: won; SSBU_T201_RESULT=win|lose forces it). Lost,
  *     or won the final: C 3 ("over"), D the next round, pushed. */
 static struct { int on, rounds, players, cur, over, mine, push_state, repush; double push_at; uint32_t pid[32], list[32][2]; int len[32];
-                int lag, lag_cur, lag_mine; uint32_t lag_list[32][2]; int lag_len[32]; } t201_br;   /* (lag: see t201_bracket_result) */
+                int lag, lag_cur, lag_mine; uint32_t lag_list[32][2]; int lag_len[32]; int lost_key; } t201_br;   /* (lag: see t201_bracket_result) */
 static int t201_round_of(int key) { int d = 0; while (key >> (d + 1)) d++; return t201_br.rounds - 1 - d; }
 static void t201_bracket_start(NexServer *s) {
     memset(&t201_br, 0, sizeof t201_br);
@@ -1467,6 +1467,8 @@ static void t201_bracket_start(NexServer *s) {
     nex_log(s, 1, "201 bracket: %d players, %d rounds; the player in match %d; (1, 0) in 5 s", t201_br.players, t201_br.rounds, leaf);
 }
 static uint32_t t201_winner(int key) {   /* (a decided match's winner: the player along their path, else its first) */
+    if (key && key == t201_br.lost_key)   /* (the match the player lost: the other one) */
+        for (int i = 0; i < t201_br.len[key]; i++) if (t201_br.list[key][i] != (uint32_t)t201_me.pid) return t201_br.list[key][i];
     for (int i = 0; i < t201_br.len[key]; i++) if (t201_br.list[key][i] == (uint32_t)t201_me.pid) return t201_br.list[key][i];
     return t201_br.len[key] ? t201_br.list[key][0] : 0;
 }
@@ -1496,6 +1498,13 @@ static void t201_bracket_result(NexServer *s, const uint8_t *b, size_t n) {
     }
     if (!won || t201_br.mine == 1 || (end_after && (unsigned long)r + 1 >= end_after)) {
         t201_br.over = 1; t201_br.cur = r + 1;
+        if (!won) t201_br.lost_key = t201_br.mine;
+        if (t201_br.mine > 1) {   /* (round r+1 as it then stands: the game finds round r's winners in it) */
+            int lo = 1 << (t201_br.rounds - 2 - r), hi = lo << 1;
+            for (int k = lo; k < hi; k++) {
+                t201_br.list[k][0] = t201_winner(2 * k); t201_br.list[k][1] = t201_winner(2 * k + 1); t201_br.len[k] = 2;
+            }
+        }
         nex_log(s, 1, "201 bracket: round %d %s (winner pid %u%s): the tourney is over; status C 3, D %d", r, !won ? "lost" : t201_br.mine == 1 ? "won, the final" : "won (SSBU_T201_END_AFTER: ended here)",
                 win, force && *force ? ", SSBU_T201_RESULT" : "", t201_br.cur);
     } else {
@@ -1532,12 +1541,20 @@ static const char *t201_bracket_status(NexOut *out) {
     int keys = (1 << t201_br.rounds) - 1;
     size_t at = no_struct_begin(out, 0);
     no_u32(out, (uint32_t)t201_env("SSBU_T201_A", 0)); no_u32(out, (uint32_t)t201_env("SSBU_T201_B", 0));
-    no_u8(out, t201_br.over ? 3 : 0); no_u8(out, (uint32_t)t201_br.cur); no_u32(out, (uint32_t)t201_env("SSBU_T201_E", 0));
+    /* E: the final's winner once decided (the game takes the final's winner from here: main+0x239acc0) */
+    no_u8(out, t201_br.over ? 3 : 0); no_u8(out, (uint32_t)t201_br.cur);
+    no_u32(out, t201_round_of(1) < t201_br.cur ? t201_winner(1) : (uint32_t)t201_env("SSBU_T201_E", 0));
     no_u32(out, (uint32_t)keys);
     for (int k = 1; k <= keys; k++) {
         no_u32(out, (uint32_t)k);
         size_t mi = no_struct_begin(out, 0);
-        no_u32(out, (uint32_t)k); no_u32(out, 1); no_u8(out, (uint32_t)t201_round_of(k)); no_u8(out, 0xff); no_u8(out, 0);
+        /* {key, the key of the match its winner goes on to (0: the final), round, state (5: decided, 0xff not yet), 0}.
+         * After a battle the tourney sequence (state 17, main+0x23825a0 -> main+0x239acc0) waits for the player's match to
+         * be decided: its record's state 5, and its winner found in the list of the match its second field names (runs
+         * U-AG sent 1 there, the final's empty list, and 0xff: a blank scene for good). */
+        int decided = t201_round_of(k) < t201_br.cur && t201_br.len[k] == 2 && (k == 1 || t201_br.len[k >> 1] == 2);
+        no_u32(out, (uint32_t)k); no_u32(out, (uint32_t)(k >> 1)); no_u8(out, (uint32_t)t201_round_of(k));
+        no_u8(out, decided ? (uint32_t)t201_env("SSBU_T201_DONE", 5) : 0xff); no_u8(out, 0);
         no_u32(out, (uint32_t)t201_br.len[k]);
         for (int i = 0; i < t201_br.len[k]; i++) no_u32(out, t201_br.list[k][i]);
         no_u8(out, 0); no_u64(out, 0);
