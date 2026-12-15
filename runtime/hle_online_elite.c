@@ -842,12 +842,36 @@ static int ts_tree(u64 ST, char *line, size_t cap) {
     }
     return n;
 }
+/* An eliminated player watching (the tourney sequence's state 21, the replay select over the bracket, main+0x2384610):
+ * the server pushes each round's close (201000, its round stored at R), but nothing on that screen asks the tourney
+ * manager to fetch the status - its idle state (main+0x16c3c00) polls only with its pending byte M+0x188 set, which the
+ * battle states set (two-window run with 0040, 2026-12-15: R went 2, 3, D stayed 1, the bracket stood at round 1). So
+ * with a newer round pushed than the status's (D < R) and the manager idle, the pending byte is set: the idle state
+ * then pushes its poll (state 6) as after a battle. Once per round. SSBU_TOURNEY_WATCH_KICK=0: off. */
+static void ts_watch_kick(void) {
+    static int off = -1, kicked = -1;
+    if (off < 0) { const char *e = getenv("SSBU_TOURNEY_WATCH_KICK"); off = e && !strcmp(e, "0"); }
+    u64 base = rt_module_main.base, T = ts_T;
+    if (off || !T || tw_rd(T, 8) != base + 0x50b94b8) return;
+    u64 ST = tw_rd(T + 0xe8, 8);
+    if (!ST || (int)tw_rd(ST + 0x218, 4) != 21) return;
+    u64 om = tw_rd(tw_rd(base + 0x52c4c58, 8) + 8, 8), M = om ? tw_rd(om + 0x98, 8) : 0;
+    if (!M) return;
+    int R = ts_R(), D = (int)tw_rd(M + 0x549, 1);
+    if (R < 0 || R == 0xff || D == 0xff || D >= R || R == kicked) return;
+    if (tw_rd(M + 0x178, 4) != 0 || tw_rd(M + 0x174, 4) != 0 || tw_rd(M + 0x188, 1)) return;
+    st8(M + 0x188, 1);
+    kicked = R;
+    fprintf(stderr, "[tourney] watching: round %d pushed, the status still at %d: the manager's pending byte set (it polls)\n", R, D);
+    fflush(stderr);
+}
 static void ts_poll(Cpu *c, const u64 args[8], void *ctx) {
     (void)c; (void)args; (void)ctx;
     static char last[4096];
     static u64 frame;
     char line[4096], sc[32];
     frame++;
+    ts_watch_kick();
     ts_line(line, sizeof line);
     if (strcmp(line, last)) {
         tq_scene(sc);

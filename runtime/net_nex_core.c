@@ -1137,9 +1137,11 @@ static void tourney_event_maps(NexOut *o) {
     /* The game's wait for the opponents' stations before each match (the tourney manager's state 7, main+0x16c5520):
      * it goes on once the stations in its match have connected, or after (this - 15) seconds (main+0x16c5594: a u16 less
      * 15 compared unsigned, so 1..14 never time out; 0 reads as 60). With made-up opponents (SSBU_T201=auto) none ever
-     * connects: 60 made every match wait 45 s (run AJ); 16 waits ~1 s. */
+     * connects: 60 made every match wait 45 s (run AJ); 16 waits ~1 s. In bracket mode a real opponent connects at
+     * once (two-window run, 2026-12-15) but a made-up one still waited 45 s: 25 waits 10 s at most. */
     const char *t201v = getenv("SSBU_T201");
-    unsigned long entry = tr_env("SSBU_TOURNEY_ENTRY_SECONDS", t201v && !strcmp(t201v, "auto") ? 16 : 60);
+    unsigned long entry = tr_env("SSBU_TOURNEY_ENTRY_SECONDS",
+                                 t201v && !strcmp(t201v, "auto") ? 16 : t201v && !strcmp(t201v, "bracket") ? 25 : 60);
     if (entry && entry < 15) entry = 15;
     if (entry > 0xffff) entry = 0xffff;
     tr_int(o, "tournament_entry_max_seconds", (int64_t)entry);
