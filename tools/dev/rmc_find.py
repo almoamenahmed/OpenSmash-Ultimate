@@ -305,6 +305,7 @@ def main():
     ap.add_argument("--table", action="append", help="dump the functions a table of pointers holds: HEX[:COUNT] (repeatable)")
     ap.add_argument("--table-depth", type=int, default=2, help="calls followed from each table entry (default 2)")
     ap.add_argument("--refs", action="append", help="dump the code that reaches a range: HEX[:LENGTH] (repeatable), and the functions it takes the addresses of")
+    ap.add_argument("--string", action="append", help="dump the code that reaches a string (exact text, NUL-ended; repeatable), and the code reaching data that points to it")
     ap.add_argument("--callers", action="append", help="list and dump the functions that call this one (hex; repeatable)")
     ap.add_argument("--callers-depth", type=int, default=3, help="levels of callers followed up (default 3)")
     ap.add_argument("--const", action="append", help="list (and dump) the functions that build a number in LO-HI (repeatable)")
@@ -351,7 +352,7 @@ def main():
             for i, t in enumerate(slots):
                 out.append(f"      [{i:2}] +{i * 8:#05x} {t:#x}{' ' + names[t] if t in names else ''}")
                 names.setdefault(t, f"{name}::slot{i}")
-                if a.rtti_dump or not (a.table or a.func or a.vtable or a.refs or a.const or a.callers or a.access):
+                if a.rtti_dump or not (a.table or a.func or a.vtable or a.refs or a.const or a.callers or a.access or a.string):
                     want(t, f"{name} vtable {vt:#x} slot {i}", 0)
     out.append("")
 
@@ -387,7 +388,7 @@ def main():
             for i, t in enumerate(slots):
                 out.append(f"      [{i:2}] +{i * 8:#05x} {t:#x}{' ' + names[t] if t in names else ''}")
                 names.setdefault(t, f"vtable {vt:#x} slot{i}")
-                if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs or a.const or a.callers or a.access):
+                if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs or a.const or a.callers or a.access or a.string):
                     want(t, f"vtable {vt:#x}{tname} slot {i} (built by {start:#x})", 0)
             if len(holders) > 40:
                 out.append("      (not dumped: too many functions load the number; rerun with --vtable to dump one)")
@@ -396,7 +397,7 @@ def main():
         for i, t in enumerate(vtable_slots(mod, rels, vt, mod.text)):
             want(t, f"vtable {vt:#x} slot {i} (--vtable)", 0)
     # (the holders themselves are dumped only when few, as a common number may be in many)
-    if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs or a.const or a.callers or a.access):
+    if len(holders) <= 40 and not (a.table or a.func or a.vtable or a.refs or a.const or a.callers or a.access or a.string):
         for start, hs in holders.items():
             want(start if start is not None else hs[0], f"loads #{a.protocol}", 0)
     else:
@@ -485,6 +486,24 @@ def main():
                 want(t, f"table {base:#x} entry {i}", a.depth - a.table_depth)
         if not any(rels.get(base + 8 * i) for i in range(count)):
             out.append("  (nothing in the file: filled while the game runs; --refs finds the code that fills it)")
+    for text_ in a.string or []:   # (a string: where it is, the data pointing at it, and the code reaching either)
+        needle = text_.encode() + b"\0"
+        img = bytes(mod.image)
+        at = [m.start() for m in re.finditer(re.escape(needle), img) if m.start() == 0 or img[m.start() - 1] == 0]
+        out.append(f"== string {text_!r}: {len(at)} place(s) {' '.join(hex(x) for x in at)}")
+        for s_at in at:
+            ptrs = sorted(w for w, t in rels.items() if t == s_at)
+            if ptrs:
+                out.append(f"  pointed to from data at {' '.join(hex(w) for w in ptrs[:16])}{' ...' if len(ptrs) > 16 else ''}")
+            for lo_ in [s_at] + ptrs[:16]:
+                for h in refs_to(mod, rels, lo_, lo_ + 1 if lo_ == s_at else lo_ + 8):
+                    start = fn.holding(h)
+                    out.append(f"  {h:#x} reaches {lo_:#x}" + (f" in function {start:#x}" if start is not None else ""))
+                    want(h, f"reaches the string {text_!r} ({lo_:#x}, at {h:#x})", a.depth - 1, take=True)
+                # (a pointer's neighbours in a table: the 8 slots around it, code ones listed)
+                if lo_ != s_at:
+                    near = [(lo_ + d, rels.get(lo_ + d)) for d in range(-0x20, 0x28, 8)]
+                    out.append("    slots around it: " + " ".join(f"{w:#x}->{t:#x}" for w, t in near if t))
     for spec in a.refs or []:   # (the code that reaches a range: e.g. what fills a table at run time)
         lo, _, length = spec.partition(":")
         lo = int(lo, 16)
