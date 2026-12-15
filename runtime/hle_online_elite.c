@@ -453,7 +453,66 @@ static void tourney_check(Cpu *c) {
     c->x[30] = lr;
     rt_lookup(tourney_check_original)(c);
     static volatile long lines;
-    if (lines++ < 60) { fprintf(stderr, "[tourney] my-match check: %s -> %s\n", line, c->x[0] & 1 ? "TRUE" : "false"); fflush(stderr); }
+    if (lines++ < 60) { fprintf(stderr, "[tourney] my-match check (from main+%#llx): %s -> %s\n", (unsigned long long)(lr - rt_module_main.base), line, c->x[0] & 1 ? "TRUE" : "false"); fflush(stderr); }
+}
+/* ---- (probe, SSBU_TOURNEY_PROBE=1) what the tourney's scene sequence waits for (13.0.5) ----
+ * The sequence object (the waiting room's: it moved to the bracket scene once its gates passed and the my-match check
+ * was TRUE) is caught at its handlers' entries (0x1554ac0 waiting, 0x1555530, 0x1555990 the gates and check, 0x1555dc0);
+ * a thread then logs, twice a second and only when something changed: its handler (+0x1c8, a function in main),
+ * +0x171, +0x1a4, +0xe0; the online manager OM = [[main+0x52c4c58]+8]: its error sink [OM+0x78] (+0x28 set: the
+ * sequence leaves for its error path 0x1555040); the tourney manager M = [OM+0x98]: its state stack (+0x128, depth
+ * +0x174), +0x178, +0x17c, pending +0x188, +0x189, +0x18a, C/D +0x548/+0x549, the time window +0x1e8/+0x1f0; and two
+ * UI objects the gates wait on: [[main+0x532f828]+8] +0xf8, +0x142 and [[main+0x532f7b8]+8] +0x98. */
+static u64 tw_obj, tw_orig[4];
+static const u64 tw_at[4] = {0x1554ac0, 0x1555530, 0x1555990, 0x1555dc0};
+static u64 tw_rd(u64 a, int n) {   /* (n bytes, little end; 0 if unmapped) */
+    u64 v, w;
+    if (!a || !kernel_read64(a & ~7ull, &v)) return 0;
+    unsigned sh = (unsigned)(a & 7) * 8;
+    if (sh && kernel_read64((a & ~7ull) + 8, &w)) v = v >> sh | w << (64 - sh); else if (sh) v >>= sh;
+    return n == 8 ? v : v & ((1ull << (8 * n)) - 1);
+}
+#define TW_HOOK(i) static void tw_entry##i(Cpu *c) { u64 lr = c->x[30]; \
+    if (tw_obj != c->x[0]) { tw_obj = c->x[0]; fprintf(stderr, "[tourney] the scene sequence is %#llx (seen at main+%#llx)\n", (unsigned long long)tw_obj, (unsigned long long)tw_at[i]); } \
+    c->x[30] = lr; rt_lookup(tw_orig[i])(c); }
+TW_HOOK(0) TW_HOOK(1) TW_HOOK(2) TW_HOOK(3)
+static DWORD WINAPI tw_main(LPVOID arg) {
+    (void)arg;
+    char last[1024] = "", line[1024];
+    u64 base = rt_module_main.base;
+    for (int quiet = 0;; Sleep(500)) {
+        u64 o = tw_obj, h = o ? tw_rd(o + 0x1c8, 8) : 0;
+        u64 om = tw_rd(tw_rd(base + 0x52c4c58, 8) + 8, 8), e = om ? tw_rd(om + 0x78, 8) : 0, m = om ? tw_rd(om + 0x98, 8) : 0;
+        u64 x = tw_rd(tw_rd(base + 0x532f828, 8) + 8, 8), g = tw_rd(tw_rd(base + 0x532f7b8, 8) + 8, 8);
+        int n = snprintf(line, sizeof line, "sequence %#llx: handler %s%#llx, +0x171 %llu, +0x1a4 %llu, +0xe0 %#llx; error sink +0x28 %#llx; ",
+                         (unsigned long long)o, h >= base && h < base + 0x8000000 ? "main+" : "", (unsigned long long)(h >= base && h < base + 0x8000000 ? h - base : h),
+                         (unsigned long long)(o ? tw_rd(o + 0x171, 1) : 0), (unsigned long long)(o ? tw_rd(o + 0x1a4, 1) : 0),
+                         (unsigned long long)(o ? tw_rd(o + 0xe0, 8) : 0), (unsigned long long)(e ? tw_rd(e + 0x28, 8) : 0));
+        if (m) {
+            unsigned depth = (unsigned)tw_rd(m + 0x174, 4);
+            n += snprintf(line + n, sizeof line - n, "manager stack [");
+            for (unsigned i = 0; i <= depth && i < 8; i++) n += snprintf(line + n, sizeof line - n, "%s%u", i ? " " : "", (unsigned)tw_rd(m + 0x128 + 4 * i, 4));
+            n += snprintf(line + n, sizeof line - n, "] depth %u, +0x178 %d, +0x17c %u, pending %u, +0x189 %u, +0x18a %u, C %u, D %u, window %#llx-%#llx; ",
+                          depth, (int)tw_rd(m + 0x178, 4), (unsigned)tw_rd(m + 0x17c, 4), (unsigned)tw_rd(m + 0x188, 1), (unsigned)tw_rd(m + 0x189, 1),
+                          (unsigned)tw_rd(m + 0x18a, 1), (unsigned)tw_rd(m + 0x548, 1), (unsigned)tw_rd(m + 0x549, 1),
+                          (unsigned long long)tw_rd(m + 0x1e8, 8), (unsigned long long)tw_rd(m + 0x1f0, 8));
+        }
+        snprintf(line + n, sizeof line - n, "UI +0xf8 %#llx +0x142 %llu, busy +0x98 %llu",
+                 (unsigned long long)(x ? tw_rd(x + 0xf8, 8) : 0), (unsigned long long)(x ? tw_rd(x + 0x142, 1) : 0), (unsigned long long)(g ? tw_rd(g + 0x98, 1) : 0));
+        if (strcmp(line, last) || ++quiet >= 20) {   /* (a change, or every 10 s) */
+            fprintf(stderr, "[tourney] watch: %s\n", line);
+            fflush(stderr);
+            strcpy(last, line);
+            quiet = 0;
+        }
+    }
+    return 0;
+}
+static void tourney_watch_install(void) {
+    static GuestFn *const fns[4] = {tw_entry0, tw_entry1, tw_entry2, tw_entry3};
+    for (int i = 0; i < 4; i++) tw_orig[i] = rt_hook_function(rt_module_main.base + tw_at[i], rt_native(fns[i], "tourney scene sequence (probe)"));
+    CloseHandle(CreateThread(NULL, 0, tw_main, NULL, 0, NULL));
+    fprintf(stderr, "[tourney] SSBU_TOURNEY_PROBE=1: the scene sequence and the tourney manager are watched\n");
 }
 static void tourney_probe_install(void) {
     const char *on = getenv("SSBU_TOURNEY_PROBE");
@@ -464,6 +523,7 @@ static void tourney_probe_install(void) {
     }
     tourney_check_original = rt_hook_function(rt_module_main.base + TOURNEY_CHECK, rt_native(tourney_check, "tourney my-match check (probe)"));
     fprintf(stderr, "[tourney] SSBU_TOURNEY_PROBE=1: the my-match check (main+0x172bcc0) %s\n", tourney_check_original ? "is logged" : "could not be hooked");
+    tourney_watch_install();
 }
 
 void service_probe_install(void) {

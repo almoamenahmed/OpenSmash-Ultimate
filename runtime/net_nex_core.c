@@ -1298,6 +1298,22 @@ static uint32_t ds_84(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
     no_struct_end(out, at);
     return 0;
 }
+/* 115/24 PreparePostObject (DataStorePreparePostParam; after each tourney battle, size 0x4200-0x5020, data type 0x12) ->
+ * DataStoreReqPostInfo {u64 data id, String url, List<KeyValue> headers, List<KeyValue> form fields, String root CA}.
+ * Unanswered (an error) unless SSBU_DS24=1: then a data id and SSBU_DS24_URL (default http://127.0.0.1:9/upload), a
+ * place the game's upload will fail to reach: a test of whether the error reply is what stops the tourney after a battle. */
+static uint32_t ds_prepare_post(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
+    in->p = in->end;
+    const char *url = getenv("SSBU_DS24_URL");
+    size_t at = no_struct_begin(out, 0);
+    no_u64(out, c->pid);
+    no_str(out, url && *url ? url : "http://127.0.0.1:9/upload");
+    no_u32(out, 0); no_u32(out, 0);
+    no_str(out, "");
+    no_struct_end(out, at);
+    nex_log(s, 1, "115/24 PreparePostObject: answered (SSBU_DS24=1): data id %llu, url %s", (unsigned long long)c->pid, url && *url ? url : "http://127.0.0.1:9/upload");
+    return 0;
+}
 /* 115/21 PostMetaBinary (DataStorePreparePostParam) -> u64 data id: nothing kept, the PID as the id */
 static uint32_t ds_post_meta_binary(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
     (void)s;
@@ -1426,7 +1442,7 @@ static const char *t201_status(NexOut *out) {
  *     a state pushed early is kept and spoils the next poll;
  *   - method 14 {tourney id (param1), match key, b, u64}: b the winner's pid (b the player: won; SSBU_T201_RESULT=win|lose forces it). Lost,
  *     or won the final: C 3 ("over"), D the next round, pushed. */
-static struct { int on, rounds, players, cur, over, mine, push_state; double push_at; uint32_t pid[32], list[32][2]; int len[32]; } t201_br;
+static struct { int on, rounds, players, cur, over, mine, push_state, repush; double push_at; uint32_t pid[32], list[32][2]; int len[32]; } t201_br;
 static int t201_round_of(int key) { int d = 0; while (key >> (d + 1)) d++; return t201_br.rounds - 1 - d; }
 static void t201_bracket_start(NexServer *s) {
     memset(&t201_br, 0, sizeof t201_br);
@@ -1480,6 +1496,7 @@ static void t201_bracket_result(NexServer *s, const uint8_t *b, size_t n) {
                 force && *force ? ", SSBU_T201_RESULT" : "", t201_br.cur, t201_br.mine, t201_br.list[t201_br.mine][1]);
     }
     t201_br.push_state = t201_br.cur; t201_br.push_at = s->now + 2;
+    t201_br.repush = 1;   /* (and once more after the next status: see t201_answer) */
 }
 static void t201_bracket_tick(NexServer *s) {
     if (!t201_br.on || t201_br.push_at <= 0 || s->now < t201_br.push_at) return;
@@ -1629,6 +1646,11 @@ static uint32_t t201_answer(NexServer *s, NexConn *c, NexIn *in, NexOut *out, un
             how = "u32 1";
         } else if (method == 12) {
             how = t201_br.on ? t201_bracket_status(out) : t201_status(out);
+            if (t201_br.on && t201_br.repush && t201_br.push_at <= 0) {
+                /* (after a result: the round's push again, 1.5 s after the status that follows it - if the game took
+                 * the first one before its post-battle poll it is a no-op; if it missed it, this clears its wait) */
+                t201_br.repush = 0; t201_br.push_state = t201_br.cur; t201_br.push_at = s->now + 1.5;
+            }
         }
         nex_log(s, 1, "201/%u from pid %llu (%zu B): %s -> %s (SSBU_T201=auto)", method, (unsigned long long)c->pid, n, n ? hex : "(nothing)", how);
         return 0;
@@ -1682,6 +1704,7 @@ static NexHandler core_handler(uint32_t protocol, uint32_t method) {
         if (method == 84) return ds_84;
         if (method == 82) return ds_post_power;
         if (method == 21) return ds_post_meta_binary;
+        if (method == 24 && getenv("SSBU_DS24") && !strcmp(getenv("SSBU_DS24"), "1")) return ds_prepare_post;
         if (method == 95) return ds_95;
         for (size_t i = 0; i < sizeof ds_no_reply; i++) if (method == ds_no_reply[i]) return read_all_reply;
         return NULL;
