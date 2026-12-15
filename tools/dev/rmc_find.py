@@ -485,6 +485,24 @@ def main():
             if known_code:
                 names.setdefault(t, f"table {base:#x}[{i}]")
                 want(t, f"table {base:#x} entry {i}", a.depth - a.table_depth)
+            elif where in rels:   # (a pointer to data: e.g. a class's descriptor - its words, two levels, code followed)
+                def show(obj, indent, level):
+                    for k in range(8):
+                        w = rels.get(obj + 8 * k)
+                        raw = mod.u64(obj + 8 * k) if obj + 8 * k + 8 <= len(mod.image) else 0
+                        if w is None:
+                            out.append(f"{indent}+{8 * k:#x}: {raw:#x}")
+                            continue
+                        code = mod.text.mem <= w < mod.text.end
+                        out.append(f"{indent}+{8 * k:#x}: -> {w:#x}{' (code)' if code else ''}")
+                        if code:
+                            names.setdefault(w, f"{obj:#x}+{8 * k:#x}")
+                            want(w, f"table {base:#x} entry {i}: {obj:#x}+{8 * k:#x}", a.depth - a.table_depth)
+                        elif level < 2 and w not in shown:
+                            shown.add(w)
+                            show(w, indent + "    ", level + 1)
+                shown = set()
+                show(t, "      ", 1)
         if not any(rels.get(base + 8 * i) for i in range(count)):
             out.append("  (nothing in the file: filled while the game runs; --refs finds the code that fills it)")
     for text_ in a.string or []:   # (a string: where it is, the data pointing at it, and the code reaching either)
