@@ -864,12 +864,21 @@ static void lan_address(void) {
 }
 
 static u16 upnp_port;   /* the port mapped (one at most: a hosted room's relay, or the client's in a lobby) */
+/* (SSBU_NEX_SERVE, hle_online.c) a host that serves the game server to its room: the server's TCP listener is on
+ * the relay's port too, so the router has to pass TCP on it as well as UDP */
+static int serve_wanted(void) { const char *v = getenv("SSBU_NEX_SERVE"); return v && *v && atoi(v) != 0; }
+static volatile LONG upnp_tcp;   /* 1: the relay's port is open for TCP too (Windows' UPnP, when serving) */
 #ifdef _WIN32
 static void upnp_close(void) {
     if (!upnp_mappings) return;
     BSTR udp = SysAllocString(L"UDP");
     IStaticPortMappingCollection_Remove(upnp_mappings, upnp_port, udp);
     SysFreeString(udp);
+    if (upnp_tcp) {
+        BSTR tcp = SysAllocString(L"TCP");
+        IStaticPortMappingCollection_Remove(upnp_mappings, upnp_port, tcp);
+        SysFreeString(tcp);
+    }
 }
 #else
 /* (linux/upnp.c: the router's port mapping through SSDP and SOAP, as Windows' UPnP NAT API does) */
@@ -905,6 +914,16 @@ static LONG upnp_add(u16 p, const char *what, char *pub, size_t n) {
                     SysFreeString(ext);
                 }
                 IStaticPortMapping_Release(map);
+                if (hosting && serve_wanted()) {   /* the game server's TCP listener, on the same port (not a lobby client's) */
+                    BSTR tcp = SysAllocString(L"TCP");
+                    IStaticPortMapping *tmap = NULL;
+                    IStaticPortMappingCollection_Remove(maps, p, tcp);
+                    if (SUCCEEDED(IStaticPortMappingCollection_Add(maps, p, tcp, p, who, VARIANT_TRUE, named, &tmap)) && tmap) {
+                        IStaticPortMapping_Release(tmap);
+                        InterlockedExchange(&upnp_tcp, 1);
+                    }
+                    SysFreeString(tcp);
+                }
                 upnp_mappings = maps;
                 upnp_port = p;
                 atexit(upnp_close);
@@ -965,6 +984,54 @@ static void write_share_file(void) {
     fclose(f);
 }
 
+/* (SSBU_NEX_SERVE) what the room's other players paste to join this host's tourney: tourney_joiner.txt beside
+ * netplay_address.txt, and the log. The address is the one the internet sees when UPnP or STUN found it. */
+static void write_joiner_file(void) {
+    if (!serve_wanted()) return;
+    LONG u = upnp_state;
+    char addr[96], note[600] = "";
+    const char *upnp_env = getenv("SSBU_NET_UPNP");
+    int upnp_off = upnp_env && !strcmp(upnp_env, "0");
+    if (u == 1 && !public_ip[0]) u = 2;   /* (the router opened the port but did not say its address) */
+    if (u == 1) {
+        snprintf(addr, sizeof addr, "%s:%u", public_ip, port);
+        if (upnp_tcp) snprintf(note, sizeof note, "Your router opened port %u for UDP and TCP by itself (UPnP): nothing to forward.\n", port);
+        else snprintf(note, sizeof note, "Your router opened UDP port %u by itself (UPnP) but not TCP: on the router, forward TCP port %u to\n"
+                                         "this PC (%s) by hand, or joiners will see an error at Online > Tourney.\n", port, port, lan_ip);
+    } else if (u == 5) {
+        snprintf(addr, sizeof addr, "%s:%u", stun_ip, port);
+        snprintf(note, sizeof note, "Your router did not open the port by itself: on the router, forward port %u, UDP and TCP, to this PC (%s).\n", port, lan_ip);
+    } else if (u == 4) {
+        snprintf(addr, sizeof addr, "%s:%u", lan_ip, port);
+        snprintf(note, sizeof note, "Your router's own internet address (%s) is behind another router or your provider's NAT: players\n"
+                                    "outside this network cannot reach you. This address is for players on the same network only.\n", public_ip);
+    } else {
+        snprintf(addr, sizeof addr, "YOUR-PUBLIC-IP:%u", port);
+        snprintf(note, sizeof note, "%s: put your internet address in place of YOUR-PUBLIC-IP (search \"what is my ip\").\n"
+                                    "On the router, forward port %u, UDP and TCP, to this PC (%s).\n",
+                 upnp_off ? "The router check is off (SSBU_NET_UPNP=0)" : "This game could not learn your internet address", port, lan_ip);
+    }
+    char quoted[2 * (NAME_LEN + 1) + 1], *q = quoted;   /* the room in PowerShell's single quotes: ' doubled, nothing expanded */
+    for (const char *r = room; *r; r++) { if (*r == '\'') *q++ = '\''; *q++ = *r; }
+    *q = 0;
+    char same[256] = "";   /* (u 4: addr is the network's already) */
+    if (u != 4) snprintf(same, sizeof same, "Players on this same network: %s:%u in place of %s.\n", lan_ip, port, addr);
+    char block[2048];
+    snprintf(block, sizeof block,
+             "Tourney joiners: in PowerShell, in your OpenSmash folder, paste these two lines:\n\n"
+             "$env:SSBU_NET_NAME=$env:USERNAME; $env:SSBU_NET_RELAY=\"%s\"; $env:SSBU_NET_ROOM='%s'; $env:SSBU_NET_LOG=\"2\"; $env:SSBU_RESULTS_LOBBY=\"off\"; "
+             "$env:SSBU_LUA_FORCE=\"is_invalid_online_sequence=0\"; $env:SSBU_TOURNEY_PROBE=\"1\"; $env:SSBU_TIME_LOG=\"1\"\n"
+             "cmd /c \"build\\ssbu.exe dump\\modules > build\\play_join.log 2>&1\"\n\n"
+             "For the host: %s%s",
+             addr, quoted, note, same);
+    char path[600];
+    snprintf(path, sizeof path, "%s/../../tourney_joiner.txt", rt_data_dir);
+    FILE *f = fopen(path, "w");
+    if (f) { fputs(block, f); fclose(f); }
+    fprintf(stderr, "[net] ---- tourney joiner command (also in tourney_joiner.txt in the OpenSmash folder) ----\n%s[net] ----\n", block);
+    fflush(stderr);
+}
+
 static DWORD WINAPI upnp_thread(LPVOID unused) {
     (void)unused;
     lan_address();
@@ -978,7 +1045,9 @@ static DWORD WINAPI upnp_thread(LPVOID unused) {
     if (state == 1) fprintf(stderr, "[net] UPnP: port %u opened; friends join %s:%u (LAN address %s)\n", port, public_ip, port, lan_ip);
     else if (state == 4) fprintf(stderr, "[net] UPnP: port %u opened, but the router's outside address %s is behind another NAT; LAN address %s\n", port, public_ip, lan_ip);
     else if (state != 5) fprintf(stderr, "[net] UPnP: %s; LAN address %s, port %u\n", state == 2 ? "no UPnP router found" : "the router refused the port", lan_ip, port);
+    if (state == 1 && serve_wanted()) fprintf(stderr, "[net] UPnP: TCP port %u (the tourney server) %s\n", port, upnp_tcp ? "opened too" : "not opened: forward it by hand");
     write_share_file();
+    write_joiner_file();
     return 0;
 }
 
@@ -3041,7 +3110,7 @@ static void start(void) {
                 if (serve_hooks && serve_hooks->start) serve_hooks->start(port, only);
                 lan_announce_start();   /* (before UPnP's share file, which says whether the room is announced) */
                 const char *upnp = getenv("SSBU_NET_UPNP");   /* 0: leave the router alone */
-                if (upnp && !strcmp(upnp, "0")) { lan_address(); upnp_state = 3; }
+                if (upnp && !strcmp(upnp, "0")) { lan_address(); upnp_state = 3; write_joiner_file(); }
                 else CloseHandle(CreateThread(NULL, 0, upnp_thread, NULL, 0, NULL));
             }
         }
