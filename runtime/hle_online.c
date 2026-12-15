@@ -15,7 +15,14 @@
  *
  * SSBU_NEX_LOCAL=1 (tests) puts the game server in the game (net_nex*.c, tools/nex in C), over any network: its
  * streams to 10.13.0.1 go to that server instead of a TCP connection, and the datagrams of Pia's NAT check to
- * 10.13.0.1 / 10.13.255.254 are answered here (every player "open", with its own virtual address and port). */
+ * 10.13.0.1 / 10.13.255.254 are answered here (every player "open", with its own virtual address and port).
+ *
+ * SSBU_NEX_SERVE=1 with SSBU_NET_HOST=1: the host of a private room runs that server (as SSBU_NEX_LOCAL) and serves it to
+ * the room's other games, which reach 10.13.0.1:60000 through the room's relay as they would the lobby's: their streams
+ * are TCP connections to the relay's address and port ("serving the room" below), their NAT check's datagrams relay
+ * DATA (net_relay.c's T_DATA hands them here; the answers go back as DATA, net_relay_deliver). The other players set
+ * nothing: their games find the server at the room's address. (2026-12-15: a shared server for a real Tourney -
+ * one per game never shares a gathering or a bracket.) */
 #define _CRT_SECURE_NO_WARNINGS
 #ifdef _WIN32
 #include <winsock2.h>
@@ -49,8 +56,17 @@ typedef int SOCKET;
 #define DEFAULT_HOST "10.13.0.1"
 #define DEFAULT_PORT 60000
 
-/* The game server in the game: SSBU_NEX_LOCAL=1 (tests) */
+/* SSBU_NEX_SERVE=1 on the host of a private room (net_hosting: from the settings, it starts nothing - the relay thread
+ * asks this). Unset, nothing below differs from before. */
+static int nex_serve_wanted(void) {
+    const char *v = getenv("SSBU_NEX_SERVE");
+    return v && *v && atoi(v) != 0 && net_hosting();
+}
+
+/* The game server in the game: SSBU_NEX_LOCAL=1 (tests), or the host serving its room (SSBU_NEX_SERVE): from the start,
+ * as net_relay_address() is NULL while hosting and online_server() would otherwise give the host no server. */
 static int nex_local(void) {
+    if (nex_serve_wanted()) return 1;
     const char *v = getenv("SSBU_NEX_LOCAL");
     if (v && *v) return atoi(v) != 0;
     (void)net_configured();   /* (the network started on first use, as before) */
@@ -58,7 +74,8 @@ static int nex_local(void) {
 }
 
 /* The server to log in to: 0 when online play is off (it needs the online lobby: a private
- * room's relay in the host's game has no game server - or the one in the game, SSBU_NEX_LOCAL). */
+ * room's relay in the host's game has no game server unless its host serves one, SSBU_NEX_SERVE - or the one in the
+ * game, SSBU_NEX_LOCAL). */
 static int online_server(char *host, size_t n, u16 *port) {
     const char *v = getenv("SSBU_ONLINE_SERVER");
     if (v && !strcmp(v, "off")) return 0;
@@ -269,12 +286,16 @@ static void changed(void) {
 static SRWLOCK nex_lock = SRWLOCK_INIT;
 static NexServer *nex_srv;
 static int nex_woke;
+static volatile int serving;   /* (SSBU_NEX_SERVE) the room's games' TCP listener is up: online_serve_start */
+static int serve_queue(u32 ip, u16 port, u16 sport, const u8 *data, size_t n);
 static void nex_stream_out(void *ctx, u32 ip, u16 port, u16 sport, const u8 *data, size_t n) {
     (void)ctx;
+    int found = 0;
     AcquireSRWLockExclusive(&stream_lock);
     for (int i = 0; i < STREAMS; i++) {
         Stream *st = &streams[i];
         if (!st->fd || !st->local || st->vip != ip || st->vport != port || st->dport != sport || st->eof) continue;
+        found = 1;
         if (st->len + n > (16u << 20)) { st->eof = 1; nex_woke = 1; break; }   /* (a game that does not read: the stream ends) */
         if (st->len + n > st->cap) {
             u32 cap = st->cap ? st->cap : 65536;
@@ -290,9 +311,12 @@ static void nex_stream_out(void *ctx, u32 ip, u16 port, u16 sport, const u8 *dat
         break;
     }
     ReleaseSRWLockExclusive(&stream_lock);
+    if (!found && serving) serve_queue(ip, port, sport, data, n);   /* (another game of the room's: its TCP connection) */
 }
 static void nex_datagram_out(void *ctx, u32 ip, u16 port, u32 src_ip, u16 sport, const u8 *data, size_t n) {
     (void)ctx;
+    /* (serving the room) to another member's address: relay DATA to its game; to this game's own, its sockets, as before */
+    if (serving && ip != net_local_ip() && net_relay_deliver(src_ip, sport, ip, port, data, (u32)n)) return;
     vsock_deliver(src_ip, sport, ip, port, data, (u32)n);
 }
 static const char *nex_part_of(void *ctx, u32 ip) {   /* (who may meet: game build, lobby code, simulation version, mods) */
@@ -360,7 +384,9 @@ static NexServer *nex_enter(void) {
          * in the middle of a fight (error 2306-0332). */
         if (nex_srv) nex_server_set_idle_timeout(nex_srv, 0);
         if (nex_srv) nex_powers_load(nex_srv);
-        if (net_log()) fprintf(stderr, "[online] the game server is in the game (SSBU_NEX_LOCAL)\n");
+        if (net_log()) fprintf(stderr, "[online] the game server is in the game (%s)\n", serving ? "SSBU_NEX_SERVE: serving the room"
+                                                                              : nex_serve_wanted() ? "SSBU_NEX_SERVE, but not serving the room: no TCP listener"
+                                                                              : "SSBU_NEX_LOCAL");
         if (nex_srv) CloseHandle(CreateThread(NULL, 0, nex_pulse, NULL, 0, NULL));
     }
     if (nex_srv) {
@@ -390,6 +416,389 @@ int online_nex_datagram(u32 src_ip, u16 sport, u32 dst, u16 dport, const void *d
     if (s) nex_datagram(s, src_ip, sport, dport, dst == server ? NEX_HOST : NEX_NAT_SECOND, data, len);
     nex_leave();
     return 1;
+}
+
+/* ---- serving the room (SSBU_NEX_SERVE=1 with SSBU_NET_HOST=1) ------------------------------------------------------
+ * The host's game server, for the room's other games. Each of their NEX streams is a TCP connection to the relay's
+ * address and port (stream_thread, on their side), which starts with the 16-byte "SSBUNEX1" header: it is taken when
+ * the relay knows that address as a member of the room at the connection's IPv4 address (net_relay_member_ok), and its
+ * bytes go to nex_stream_open / nex_stream_bytes / nex_stream_closed under nex_lock, as this game's own do. What the
+ * server answers on it (nex_stream_out) is queued in its Remote, under nex_lock; a writer thread a connection sends it
+ * outside every lock, so a slow player never stalls the server. A member the relay drops (LEAVE, silent 10 s, a new
+ * game from its place) has its streams closed (online_serve_drop): the server's own leave then runs, as when a game
+ * closes them - there is no idle timeout (nex_enter). Locks: nex_lock, then remote_lock (never the other way, never with
+ * stream_lock); net_relay.c's relay_rooms_lock comes after nex_lock and is never held while it calls here. */
+#define REMOTES 32                  /* streams at once (two a game: 60000 and 60001) */
+#define SERVE_CONNS 48              /* connections being read at once, before and after their header */
+#define SERVE_HEAD_MS 10000         /* (a connection that says nothing holds no thread for long) */
+#define SERVE_QUEUE_MAX (16u << 20) /* (a game that does not read: its stream ends, as nex_stream_out's local one) */
+#define SERVE_SEND_MS 30000         /* a send that moves nothing for this long: the game does not read (its stream ends) */
+#define SERVE_POLL_MS 1000          /* the reader looks at its slot this often between bytes (see serve_conn's loop) */
+#ifdef MSG_NOSIGNAL
+#define SEND_FLAGS MSG_NOSIGNAL
+#else
+#define SEND_FLAGS 0
+#endif
+typedef struct Remote {
+    int used, refs;          /* refs: its reader (serve_conn) and its writer (serve_writer); the last one frees it */
+    int open;                /* the server holds its stream: changed under nex_lock and remote_lock both */
+    int dead;                /* the writer stops (the stream is over) */
+    SOCKET s;
+    u32 vip, peer;
+    u16 vport, dport, peer_port;
+    u8 *q;                   /* what the server answered, not sent yet */
+    u32 qlen, qcap;
+} Remote;
+static Remote remotes[REMOTES];
+static SRWLOCK remote_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE remote_change = CONDITION_VARIABLE_INIT;
+static int serve_conns;      /* (remote_lock) connections being read */
+static SOCKET serve_sock = INVALID_SOCKET;
+
+static void ip_text(char out[16], u32 ip) { snprintf(out, 16, "%u.%u.%u.%u", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255); }
+
+/* (nex_stream_out, under nex_lock) n bytes for a room member's stream: 1 if there is one */
+static int serve_queue(u32 ip, u16 port, u16 sport, const u8 *data, size_t n) {
+    int found = 0;
+    AcquireSRWLockExclusive(&remote_lock);
+    for (int k = 0; k < REMOTES && !found; k++) {
+        Remote *r = &remotes[k];
+        if (!r->used || !r->open || r->dead || r->vip != ip || r->vport != port || r->dport != sport) continue;
+        found = 1;
+        if (r->qlen + n > SERVE_QUEUE_MAX) {   /* (the reader sees dead within SERVE_POLL_MS and closes the stream) */
+            char who[16];
+            ip_text(who, ip);
+            fprintf(stderr, "[online] serving the room: %s's stream to port %u does not read: closed\n", who, sport);
+            r->dead = 1;
+            shutdown(r->s, SD_BOTH);
+            break;
+        }
+        if (r->qlen + n > r->qcap) {
+            u32 cap = r->qcap ? r->qcap : 65536;
+            while (cap < r->qlen + n) cap *= 2;
+            u8 *b = realloc(r->q, cap);
+            if (!b) { r->dead = 1; shutdown(r->s, SD_BOTH); break; }
+            r->q = b;
+            r->qcap = cap;
+        }
+        memcpy(r->q + r->qlen, data, n);
+        r->qlen += (u32)n;
+    }
+    if (found) WakeAllConditionVariable(&remote_change);
+    ReleaseSRWLockExclusive(&remote_lock);
+    return found;
+}
+
+static void serve_release(int k) {   /* (its reader or its writer is done with it) */
+    Remote *r = &remotes[k];
+    SOCKET s = INVALID_SOCKET;
+    u8 *q = NULL;
+    AcquireSRWLockExclusive(&remote_lock);
+    if (--r->refs == 0) {
+        s = r->s;
+        q = r->q;
+        memset(r, 0, sizeof *r);
+        r->s = INVALID_SOCKET;
+    }
+    ReleaseSRWLockExclusive(&remote_lock);
+    if (s != INVALID_SOCKET) closesocket(s);
+    free(q);
+}
+
+static DWORD WINAPI serve_writer(LPVOID arg) {
+    int k = (int)(intptr_t)arg;
+    Remote *r = &remotes[k];
+    AcquireSRWLockExclusive(&remote_lock);
+    for (;;) {
+        while (!r->qlen && !r->dead) SleepConditionVariableSRW(&remote_change, &remote_lock, INFINITE, 0);
+        if (r->dead) break;
+        u8 *b = r->q;
+        u32 n = r->qlen, at = 0;
+        SOCKET s = r->s;
+        r->q = NULL;
+        r->qlen = r->qcap = 0;
+        ReleaseSRWLockExclusive(&remote_lock);
+        while (at < n) {   /* (blocking: everything goes, in order) */
+            int m = send(s, (const char *)b + at, n - at > 0x10000 ? 0x10000 : (int)(n - at), SEND_FLAGS);
+            if (m <= 0) break;
+            at += (u32)m;
+        }
+        free(b);
+        AcquireSRWLockExclusive(&remote_lock);
+        if (at < n) { r->dead = 1; shutdown(s, SD_BOTH); }   /* (failed or SERVE_SEND_MS stuck: the reader sees dead and closes the stream) */
+    }
+    ReleaseSRWLockExclusive(&remote_lock);
+    serve_release(k);
+    return 0;
+}
+
+static void serve_conn_done(void) {
+    AcquireSRWLockExclusive(&remote_lock);
+    serve_conns--;
+    ReleaseSRWLockExclusive(&remote_lock);
+}
+
+static int recv_all(SOCKET s, u8 *p, int n) {
+    for (int got = 0; got < n;) {
+        int m = recv(s, (char *)p + got, n - got, 0);
+        if (m <= 0) return 0;
+        got += m;
+    }
+    return 1;
+}
+
+static void sock_timeout(SOCKET s, int opt, int ms) {   /* (SO_RCVTIMEO / SO_SNDTIMEO; 0: none) */
+#ifdef _WIN32
+    DWORD t = (DWORD)ms;
+#else
+    struct timeval t = {ms / 1000, ms % 1000 * 1000};
+#endif
+    setsockopt(s, SOL_SOCKET, opt, (const char *)&t, sizeof t);
+}
+static void recv_timeout(SOCKET s, int ms) { sock_timeout(s, SO_RCVTIMEO, ms); }
+
+/* 1: s has bytes (or its end, or an error: recv says which) within ms; 0: not yet. */
+static int wait_readable(SOCKET s, int ms) {
+#ifdef _WIN32
+    fd_set r;
+    FD_ZERO(&r);
+    FD_SET(s, &r);
+    struct timeval tv = {ms / 1000, ms % 1000 * 1000};
+    return select(0, &r, NULL, NULL, &tv) != 0;   /* (SOCKET_ERROR too: the recv then fails and ends the loop) */
+#else
+    struct pollfd p = {s, POLLIN, 0};
+    int n = poll(&p, 1, ms);
+    return n > 0 || (n < 0 && errno != EINTR);
+#endif
+}
+
+typedef struct ServeConn { SOCKET s; u32 peer; u16 peer_port; } ServeConn;
+
+/* One connection from a room member: its header, then its bytes to the server until it ends. */
+static DWORD WINAPI serve_conn(LPVOID arg) {
+    ServeConn c = *(ServeConn *)arg;
+    free(arg);
+    char peer[16], who[16];
+    ip_text(peer, c.peer);
+    u8 head[16] = {0};
+    recv_timeout(c.s, SERVE_HEAD_MS);
+    int ok = recv_all(c.s, head, sizeof head) && !memcmp(head, "SSBUNEX1", 8);
+    recv_timeout(c.s, 0);
+    u32 vip = ok ? (u32)head[8] << 24 | (u32)head[9] << 16 | (u32)head[10] << 8 | head[11] : 0;
+    u16 vport = (u16)(head[12] << 8 | head[13]), dport = (u16)(head[14] << 8 | head[15]);
+    ip_text(who, vip);
+    int k = -1;
+    const char *why = !ok ? "no SSBUNEX1 header" : vip == net_local_ip() ? "that is this game's own address (its streams are in the game)"
+                    : !net_relay_member_ok(vip, c.peer) ? "not a member of the room from that address" : NULL;
+    if (!why) {
+        int one = 1;
+        setsockopt(c.s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
+        /* (2026-12 review) Winsock does not promise that another thread's shutdown() ends a send or recv already
+         * blocked on the socket (Linux does, so the loopback test could not show it). So nothing here waits on one:
+         * a send that moves nothing for SERVE_SEND_MS fails (the writer marks the slot dead), the reader waits for
+         * bytes SERVE_POLL_MS at a time and looks at its slot in between, and keep-alive notices a PC that is gone. */
+        sock_timeout(c.s, SO_SNDTIMEO, SERVE_SEND_MS);
+        setsockopt(c.s, SOL_SOCKET, SO_KEEPALIVE, (const char *)&one, sizeof one);
+        NexServer *ns = nex_enter();
+        AcquireSRWLockExclusive(&remote_lock);
+        for (int i = 0; i < REMOTES && k < 0; i++)
+            if (!remotes[i].used) k = i;
+        if (k >= 0) {   /* (the socket is the slot's from here: serve_release closes it) */
+            Remote *r = &remotes[k];
+            memset(r, 0, sizeof *r);
+            r->used = 1; r->refs = 1; r->open = 1;
+            r->s = c.s;
+            r->vip = vip; r->vport = vport; r->dport = dport;
+            r->peer = c.peer; r->peer_port = c.peer_port;
+        }
+        ReleaseSRWLockExclusive(&remote_lock);
+        /* (2026-12 review) The membership again, now that the slot is open and under nex_lock: the relay may have
+         * dropped vip since the check above. drop_member takes it out of rooms[] before its hook (online_serve_drop)
+         * looks for open slots, and the hook waits for nex_lock - so either this check fails, or the hook finds this
+         * slot and closes the stream after it opened. Without it, a stream opened for a player already gone would
+         * never close (no idle timeout): a ghost login, and its vip handed to the next one to join. (Lock order:
+         * nex_lock, then relay_rooms_lock - allowed; remote_lock is not held.) */
+        int member = k >= 0 && net_relay_member_ok(vip, c.peer);
+        int opened = ns && member && nex_stream_open(ns, vip, vport, dport);
+        if (!opened && k >= 0) {
+            AcquireSRWLockExclusive(&remote_lock);
+            remotes[k].open = 0;
+            ReleaseSRWLockExclusive(&remote_lock);
+        }
+        nex_leave();
+        why = !ns ? "no game server" : k < 0 ? "too many streams" : !member ? "not a member of the room from that address"
+            : !opened ? "the server holds that stream already" : NULL;
+        if (!why) {
+            AcquireSRWLockExclusive(&remote_lock);
+            remotes[k].refs++;   /* (the writer's) */
+            ReleaseSRWLockExclusive(&remote_lock);
+            HANDLE t = CreateThread(NULL, 0, serve_writer, (LPVOID)(intptr_t)k, 0, NULL);
+            if (t) CloseHandle(t);
+            else { serve_release(k); why = "no writer thread"; }
+            if (why) {   /* (opened: the server lets go of it again) */
+                ns = nex_enter();
+                AcquireSRWLockExclusive(&remote_lock);
+                remotes[k].open = 0;
+                ReleaseSRWLockExclusive(&remote_lock);
+                if (ns) nex_stream_closed(ns, vip, vport, dport);
+                nex_leave();
+            }
+        }
+    }
+    if (why) {
+        if (ok) fprintf(stderr, "[online] serving the room: refused a stream from %s:%u (as %s:%u to port %u): %s\n", peer, c.peer_port,
+                        who, vport, dport, why);
+        else fprintf(stderr, "[online] serving the room: refused a connection from %s:%u: %s\n", peer, c.peer_port, why);
+        if (k >= 0) serve_release(k);
+        else closesocket(c.s);
+        serve_conn_done();
+        return 0;
+    }
+    fprintf(stderr, "[online] serving the room: stream from %s:%u (%s:%u) to port %u accepted\n", peer, c.peer_port, who, vport, dport);
+    const char *end;
+    char chunk[16384];
+    for (;;) {
+        if (!wait_readable(c.s, SERVE_POLL_MS)) {   /* (nothing yet: is the stream still on?) */
+            AcquireSRWLockShared(&remote_lock);
+            int open = remotes[k].open, dead = remotes[k].dead;
+            ReleaseSRWLockShared(&remote_lock);
+            if (!open) { end = "the relay dropped the player"; break; }
+            if (dead) { end = "its answers could not be sent"; break; }
+            continue;
+        }
+        int n = recv(c.s, chunk, sizeof chunk, 0);
+        if (n <= 0) { end = n < 0 ? "error" : "end of stream"; break; }
+        NexServer *ns = nex_enter();
+        int open = remotes[k].open;   /* (open changes under nex_lock too, which this holds) */
+        int fine = open && ns && nex_stream_bytes(ns, vip, vport, dport, (const u8 *)chunk, (size_t)n);
+        nex_leave();
+        if (!open) { end = "the relay dropped the player"; break; }
+        if (!fine) { end = "not NEX"; break; }
+    }
+    NexServer *ns = nex_enter();
+    AcquireSRWLockExclusive(&remote_lock);
+    int was_open = remotes[k].open;
+    remotes[k].open = 0;
+    remotes[k].dead = 1;
+    shutdown(c.s, SD_BOTH);   /* (the writer's send ends) */
+    WakeAllConditionVariable(&remote_change);
+    ReleaseSRWLockExclusive(&remote_lock);
+    if (was_open && ns) nex_stream_closed(ns, vip, vport, dport);   /* (the others of its gathering are told) */
+    nex_leave();
+    if (!was_open) end = "the player left the room";   /* (online_serve_drop let go of it: its shutdown ended the recv) */
+    fprintf(stderr, "[online] serving the room: stream from %s (%s:%u) to port %u closed (%s)\n", peer, who, vport, dport, end);
+    serve_release(k);
+    serve_conn_done();
+    return 0;
+}
+
+static DWORD WINAPI serve_accept(LPVOID arg) {
+    (void)arg;
+    for (;;) {
+        struct sockaddr_in from;
+        socklen_t len = sizeof from;
+        SOCKET s = accept(serve_sock, (struct sockaddr *)&from, &len);
+        if (s == INVALID_SOCKET) { Sleep(100); continue; }
+        AcquireSRWLockExclusive(&remote_lock);
+        int room = serve_conns < SERVE_CONNS;
+        if (room) serve_conns++;
+        ReleaseSRWLockExclusive(&remote_lock);
+        ServeConn *c = room ? malloc(sizeof *c) : NULL;
+        HANDLE t = NULL;
+        if (c) {
+            c->s = s;
+            c->peer = ntohl(from.sin_addr.s_addr);
+            c->peer_port = ntohs(from.sin_port);
+            t = CreateThread(NULL, 0, serve_conn, c, 0, NULL);
+        }
+        if (t) { CloseHandle(t); continue; }
+        char peer[16];
+        ip_text(peer, ntohl(from.sin_addr.s_addr));
+        fprintf(stderr, "[online] serving the room: refused a connection from %s:%u: %s\n", peer, ntohs(from.sin_port),
+                room ? "no thread for it" : "too many connections");
+        free(c);
+        closesocket(s);
+        if (room) serve_conn_done();
+    }
+    return 0;
+}
+
+/* (net_relay.c, the relay just up: start()) The listener, on the relay's address and port, when this game serves its
+ * room. Nothing here takes nex_lock: start() is still running, and a thread under nex_lock may be waiting for it
+ * (net_local_ip). The server itself is made by the first nex_enter, this game's or a member's. */
+static void online_serve_start(u16 port, const char *bind_ip) {
+    if (serving || !nex_serve_wanted()) return;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    if (bind_ip && *bind_ip) inet_pton(AF_INET, bind_ip, &a.sin_addr);
+#ifndef _WIN32
+    int one = 1;   /* (a restart within TIME_WAIT's minutes; on Windows the option would let another program take the port) */
+    if (s != INVALID_SOCKET) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+#endif
+    if (s == INVALID_SOCKET || bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 16)) {
+        fprintf(stderr, "[online] SSBU_NEX_SERVE: cannot listen on TCP port %u (in use?): the room's other games will not reach the game server\n", port);
+        if (s != INVALID_SOCKET) closesocket(s);
+        return;
+    }
+    serve_sock = s;
+    serving = 1;   /* (before the first connection) */
+    HANDLE t = CreateThread(NULL, 0, serve_accept, NULL, 0, NULL);
+    if (!t) {
+        serving = 0;
+        closesocket(s);
+        serve_sock = INVALID_SOCKET;
+        fprintf(stderr, "[online] SSBU_NEX_SERVE: no thread for the TCP listener: not serving the room\n");
+        return;
+    }
+    CloseHandle(t);
+    fprintf(stderr, "[online] serving the game server to the room on TCP port %u%s%s\n", port, bind_ip && *bind_ip ? " at " : "",
+            bind_ip && *bind_ip ? bind_ip : "");
+}
+
+/* (net_relay.c's drop_member, the relay thread, no relay lock held) vip left the room or went silent: its streams close,
+ * and the server lets go of them now (the readers see them closed, and stop). */
+static void online_serve_drop(u32 vip) {
+    if (!serving) return;
+    int any = 0;
+    AcquireSRWLockShared(&remote_lock);   /* (none: the server is not made for nothing) */
+    for (int k = 0; k < REMOTES && !any; k++) any = remotes[k].used && remotes[k].open && remotes[k].vip == vip;
+    ReleaseSRWLockShared(&remote_lock);
+    if (!any) return;
+    struct { u16 vport, dport; } gone[REMOTES];
+    int n = 0;
+    NexServer *ns = nex_enter();
+    AcquireSRWLockExclusive(&remote_lock);
+    for (int k = 0; k < REMOTES; k++) {
+        Remote *r = &remotes[k];
+        if (!r->used || !r->open || r->vip != vip) continue;
+        r->open = 0;
+        r->dead = 1;
+        shutdown(r->s, SD_BOTH);
+        gone[n].vport = r->vport;
+        gone[n].dport = r->dport;
+        n++;
+    }
+    if (n) WakeAllConditionVariable(&remote_change);
+    ReleaseSRWLockExclusive(&remote_lock);
+    for (int i = 0; i < n && ns; i++) nex_stream_closed(ns, vip, gone[i].vport, gone[i].dport);
+    nex_leave();
+    char who[16];
+    ip_text(who, vip);
+    if (n) fprintf(stderr, "[online] serving the room: %s left the room: %d stream%s closed\n", who, n, n == 1 ? "" : "s");
+}
+
+/* (net_relay.c's T_DATA, the relay thread) a member's datagram to 10.13.0.1 / 10.13.255.254 */
+static int serve_datagram(u32 src_ip, u16 sport, u32 dst, u16 dport, const void *data, u32 len) {
+    return serving && online_nex_datagram(src_ip, sport, dst, dport, data, len);
+}
+
+/* (before main: the relay calls these from start() on) */
+__attribute__((constructor)) static void serve_register(void) {
+    static const NetServeHooks hooks = {online_serve_start, serve_datagram, online_serve_drop};
+    net_relay_serve(&hooks);
 }
 
 /* The lobby's real address: host[:port], from SSBU_NET_RELAY or online_server.txt (net_relay.c). */

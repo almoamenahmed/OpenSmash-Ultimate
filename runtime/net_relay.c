@@ -477,6 +477,9 @@ int net_log(void) { configure(); return logging; }
 const char *net_player_name(void) { configure_backend(); return net_backend ? net_backend->name() : name; }
 const char *net_relay_address(void) { configure(); return !hosting && !lan_mode && relay_text[0] ? relay_text : NULL; }
 const char *net_lobby_code(void) { configure(); return room; }
+/* (SSBU_NEX_SERVE) hosting a private room: from the settings alone, never start() - the relay thread and start()
+ * itself ask it */
+int net_hosting(void) { configure(); return configured > 0 && hosting && !net_backend; }
 
 /* ---- the relay (host mode) ------------------------------------------------------------ */
 typedef struct Member { struct sockaddr_in at; u64 nonce, seen; u32 ip; char name[NAME_LEN + 1]; } Member;
@@ -527,6 +530,22 @@ static int join_tail(const u8 *p, int n, u32 *sim, const u8 **mods) {
 #define ROOMS 64
 static Room rooms[ROOMS];
 static SOCKET relay_sock = INVALID_SOCKET;
+/* (SSBU_NEX_SERVE, hle_online.c: the host's game server, served to its room) rooms[] is the relay thread's: it changes
+ * it, and reads it without a lock. Other threads read it too now (the server's TCP accept, net_relay_member_ok; its
+ * datagrams, net_relay_deliver, from any thread under hle_online.c's nex_lock), so the relay thread changes a member
+ * (JOIN's add, a member back from a new place, drop_member) under relay_rooms_lock, and they read under it, shared. The
+ * lock order is nex_lock, then relay_rooms_lock: nothing is called out of this file while it is held, and the relay thread
+ * holds it only while changing rooms[], never while it calls the server (T_DATA, drop_member). */
+static SRWLOCK relay_rooms_lock = SRWLOCK_INIT;
+static const NetServeHooks *serve_hooks;
+void net_relay_serve(const NetServeHooks *hooks) { serve_hooks = hooks; }
+/* The room this game hosts (its own game joined it with room's name; a relay may hold other rooms, and their 10.13.0.x
+ * are other players): NULL until then. (relay_rooms_lock shared, or the relay thread) */
+static Room *served_room(void) {
+    for (int i = 0; i < ROOMS; i++)
+        if (rooms[i].count && !strcmp(rooms[i].name, room)) return &rooms[i];
+    return NULL;
+}
 
 static int same_addr(const struct sockaddr_in *a, const struct sockaddr_in *b) {
     return a->sin_addr.s_addr == b->sin_addr.s_addr && a->sin_port == b->sin_port;
@@ -550,8 +569,16 @@ static void tell_members(const Room *r) {
 
 static void drop_member(Room *r, int i) {
     if (logging) fprintf(stderr, "[net] relay: %s left room %s\n", r->members[i].name, r->name);
+    u32 ip = r->members[i].ip;
+    int served = r == served_room();
+    AcquireSRWLockExclusive(&relay_rooms_lock);
     r->members[i] = r->members[--r->count];
+    ReleaseSRWLockExclusive(&relay_rooms_lock);
     tell_members(r);
+    /* (SSBU_NEX_SERVE) its streams to the host's game server close: the server's own leave then runs (the gathering,
+     * the others told), as when the game itself closes them. The server has no idle timeout (hle_online.c), so without
+     * this a member gone silent would stay logged in forever. */
+    if (served && serve_hooks && serve_hooks->drop) serve_hooks->drop(ip);
 }
 
 static void relay_packet(const u8 *p, int n, const struct sockaddr_in *from) {
@@ -586,7 +613,13 @@ static void relay_packet(const u8 *p, int n, const struct sockaddr_in *from) {
         if (m < 0) {   /* a member coming back from a new place, or a new one */
             for (int i = 0; i < ROOMS && m < 0; i++)
                 for (int j = 0; j < rooms[i].count; j++)
-                    if (rooms[i].members[j].nonce == nonce && !strcmp(rooms[i].name, want)) { r = &rooms[i]; m = j; r->members[j].at = *from; break; }
+                    if (rooms[i].members[j].nonce == nonce && !strcmp(rooms[i].name, want)) {
+                        r = &rooms[i]; m = j;
+                        AcquireSRWLockExclusive(&relay_rooms_lock);
+                        r->members[j].at = *from;
+                        ReleaseSRWLockExclusive(&relay_rooms_lock);
+                        break;
+                    }
         }
         if (m < 0) {
             r = NULL;
@@ -621,6 +654,7 @@ static void relay_packet(const u8 *p, int n, const struct sockaddr_in *from) {
                 send_udp(relay_sock, rej, len, from);
                 return;
             }
+            AcquireSRWLockExclusive(&relay_rooms_lock);   /* (until the member is in: the server's threads read rooms[]) */
             if (!r->count) {   /* the host (the first): its game's, which the others' are held to */
                 memcpy(r->build, build, BUILD_LEN);
                 r->tail = jlen > 0;
@@ -640,6 +674,7 @@ static void relay_packet(const u8 *p, int n, const struct sockaddr_in *from) {
             r->members[m].nonce = nonce;
             r->members[m].ip = ip;
             snprintf(r->members[m].name, sizeof r->members[m].name, "%s", who);
+            ReleaseSRWLockExclusive(&relay_rooms_lock);
             if (logging) fprintf(stderr, "[net] relay: %s joined room %s as 10.13.%u.%u\n", who, r->name, ip >> 8 & 255, ip & 255);
             tell_members(r);
         }
@@ -672,12 +707,57 @@ static void relay_packet(const u8 *p, int n, const struct sockaddr_in *from) {
         src->seen = now_ms();
         if (get32(p + 4) != src->ip) return;   /* (only from its own address) */
         u32 dst = get32(p + 8);
+        /* (SSBU_NEX_SERVE) to the game server's addresses, 10.13.0.1 and nncs2's 10.13.255.254, which no member has:
+         * Pia's NAT check and keep-alive of the room's other games, for the host's game server (hle_online.c answers
+         * through net_relay_deliver). Not served: dropped below, as before. (No lock is held here: the server's answer
+         * takes relay_rooms_lock.) */
+        if ((dst == NET_GATEWAY || dst == (NET_SUBNET | 0xFFFE)) && serve_hooks && serve_hooks->datagram && r == served_room() &&
+            serve_hooks->datagram(src->ip, get16(p + 12), dst, get16(p + 14), p + 16, (u32)(n - 16)))
+            return;
         for (int j = 0; j < r->count; j++)
             if (j != m && (dst == NET_BROADCAST || dst == 0xFFFFFFFFu || r->members[j].ip == dst))
                 send_udp(relay_sock, p, n, &r->members[j].at);
         return;
     }
     }
+}
+
+/* (SSBU_NEX_SERVE, hle_online.c's TCP accept) 1: vip is a member of the room this game hosts, and its relay address
+ * is peer_ip's (host order) - a stream that says it is from vip comes from that member's PC. */
+int net_relay_member_ok(u32 vip, u32 peer_ip) {
+    int ok = 0;
+    AcquireSRWLockShared(&relay_rooms_lock);
+    Room *r = hosting ? served_room() : NULL;
+    for (int j = 0; r && j < r->count && !ok; j++)
+        ok = r->members[j].ip == vip && ntohl(r->members[j].at.sin_addr.s_addr) == peer_ip;
+    ReleaseSRWLockShared(&relay_rooms_lock);
+    return ok;
+}
+
+/* (SSBU_NEX_SERVE, hle_online.c, under nex_lock; any thread, the relay thread's T_DATA too) A datagram of the host's
+ * game server (from 10.13.0.1 or 10.13.255.254) to a member of the room, as relay DATA: the member's game takes DATA
+ * from any source address (client_thread). 0: dst is no member. */
+int net_relay_deliver(u32 src_ip, u16 sport, u32 dst_ip, u16 dport, const void *data, u32 len) {
+    if (!hosting || relay_sock == INVALID_SOCKET || len > 65000) return 0;
+    struct sockaddr_in to;
+    int found = 0;
+    AcquireSRWLockShared(&relay_rooms_lock);   /* (the address only: sent after) */
+    Room *r = served_room();
+    for (int j = 0; r && j < r->count && !found; j++)
+        if (r->members[j].ip == dst_ip) { to = r->members[j].at; found = 1; }
+    ReleaseSRWLockShared(&relay_rooms_lock);
+    if (!found) return 0;
+    u8 stack[1600], *buf = 16 + len <= sizeof stack ? stack : malloc(16 + len);
+    if (!buf) return 0;
+    relay_header(buf, T_DATA);
+    put32(buf + 4, src_ip);
+    put32(buf + 8, dst_ip);
+    put16(buf + 12, sport);
+    put16(buf + 14, dport);
+    memcpy(buf + 16, data, len);
+    send_udp(relay_sock, buf, (int)(16 + len), &to);
+    if (buf != stack) free(buf);
+    return 1;
 }
 
 /* ---- STUN: the relay's address outside the router, when UPnP opened nothing --------------
@@ -2956,6 +3036,9 @@ static void start(void) {
                 big_sends(relay_sock);
                 CloseHandle(CreateThread(NULL, 0, relay_thread, NULL, 0, NULL));
                 fprintf(stderr, "[net] hosting the relay on UDP port %u, room %s\n", port, room);
+                /* (SSBU_NEX_SERVE) the game server's TCP listener for the room's other games, on the same address and
+                 * port: from now, not once this game goes Online - a player may log in before the host does */
+                if (serve_hooks && serve_hooks->start) serve_hooks->start(port, only);
                 lan_announce_start();   /* (before UPnP's share file, which says whether the room is announced) */
                 const char *upnp = getenv("SSBU_NET_UPNP");   /* 0: leave the router alone */
                 if (upnp && !strcmp(upnp, "0")) { lan_address(); upnp_state = 3; }

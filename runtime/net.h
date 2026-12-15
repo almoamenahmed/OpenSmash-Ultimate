@@ -144,6 +144,20 @@ void ldn_list_end(u32 seq);
 void net_send(u32 src_ip, u16 src_port, u32 dst_ip, u16 dst_port, const void *data, u32 len);
 /* (hle_net.c) A datagram for this player's sockets, from the relay, another player directly, or looped back. */
 void vsock_deliver(u32 src_ip, u16 src_port, u32 dst_ip, u16 dst_port, const void *data, u32 len);
+
+/* (SSBU_NEX_SERVE=1 with SSBU_NET_HOST=1, hle_online.c) The host's game serves its in-game NEX server to the room it
+ * hosts: a TCP listener on the relay's address and port for the other games' streams, and their datagrams to the
+ * server's addresses. The relay calls hle_online.c through these hooks (registered by its constructor), so that the
+ * tests that build net_relay.c alone link as before. */
+typedef struct NetServeHooks {
+    void (*start)(u16 port, const char *bind);   /* the relay is up on UDP port (bind: SSBU_NET_BIND, NULL any) */
+    int (*datagram)(u32 src_ip, u16 sport, u32 dst, u16 dport, const void *data, u32 len);   /* 1: the server's */
+    void (*drop)(u32 vip);                       /* a member left or went silent: its streams close */
+} NetServeHooks;
+void net_relay_serve(const NetServeHooks *hooks);
+int net_hosting(void);                           /* hosting a private room (settings only: never starts the network) */
+int net_relay_member_ok(u32 vip, u32 peer_ip);   /* vip is a member of the hosted room, at peer_ip (host order) */
+int net_relay_deliver(u32 src_ip, u16 sport, u32 dst_ip, u16 dport, const void *data, u32 len);   /* 0: no member */
 /* (hle_net.c) ms since the address ip last sent this player a datagram (vsock_deliver), 1e12: never */
 double net_heard_ago(u32 ip);
 /* (net_relay.c) ms since the relay last answered this game (its PONG), -1: not joined or another backend */
