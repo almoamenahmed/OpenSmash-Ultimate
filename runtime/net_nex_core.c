@@ -1777,6 +1777,18 @@ static void t201_close_round(NexServer *s, T201Tourney *t, int r) {
                     : "its next status gives the bracket as it stood, the push 1.5 s after it");
         }
     }
+    /* Players out in an earlier round who stay to watch: the bracket as it is now, and the push that has their game ask
+     * for it. Without it their bracket stayed at the round they lost (two-window run, 2026-12-15: the joiner, out in
+     * round 0, saw nothing past round 1). SSBU_T201_WATCH=0: as before. */
+    const char *wv = getenv("SSBU_T201_WATCH");
+    if (!(wv && !strcmp(wv, "0")))
+        for (int i = 0; i < t->np; i++) {
+            T201Player *p = &t->p[i];
+            if (!p->out || p->left || p->detached || p->D > r) continue;   /* (D > r: out this round, pushed above) */
+            p->C = 3; p->D = r + 1; p->view = r + 1; p->lag = 0;
+            t201_push_at(p, r + 1, s->now + 2, 1);
+            nex_log(s, 1, "201 tourney %u: pid %u, out, watching: status C 3, D %d, then the push (%u, %d)", t->tid, p->pid, r + 1, t->tid, r + 1);
+        }
     for (int i = 0; i < t->np; i++) if (!t->p[i].out && !t->p[i].left && !t->p[i].detached) alive++;
     nex_log(s, 1, "201 tourney %u: round %d closed%s", t->tid, r, r + 1 >= t->rounds ? ": the tourney is over" : !alive ? ": no real player left in it, over" : "");
     if (r + 1 >= t->rounds || !alive) { t->phase = T201_OVER; t->over_at = s->now; return; }
