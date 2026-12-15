@@ -1424,7 +1424,7 @@ static const char *t201_status(NexOut *out) {
  *   - one notification type 201000, param1 1 always, param2 the round in play, equal to the status's D: (1, 0) 5 s after
  *     the join, then one only when a round starts, 2 s after the result (method 14) of the round before. Never ahead:
  *     a state pushed early is kept and spoils the next poll;
- *   - method 14 {match, a, b, u64}: b the winner's pid (b the player: won; SSBU_T201_RESULT=win|lose forces it). Lost,
+ *   - method 14 {tourney id (param1), match key, b, u64}: b the winner's pid (b the player: won; SSBU_T201_RESULT=win|lose forces it). Lost,
  *     or won the final: C 3 ("over"), D the next round, pushed. */
 static struct { int on, rounds, players, cur, over, mine, push_state; double push_at; uint32_t pid[32], list[32][2]; int len[32]; } t201_br;
 static int t201_round_of(int key) { int d = 0; while (key >> (d + 1)) d++; return t201_br.rounds - 1 - d; }
@@ -1455,9 +1455,11 @@ static uint32_t t201_winner(int key) {   /* (a decided match's winner: the playe
 }
 static void t201_bracket_result(NexServer *s, const uint8_t *b, size_t n) {
     if (!t201_br.on || t201_br.over || n < 25) return;
-    uint32_t match = (uint32_t)b[5] | (uint32_t)b[6] << 8 | (uint32_t)b[7] << 16 | (uint32_t)b[8] << 24;
+    /* ({u32 the tourney id pushed (param1), u32 the match's key, u32 the winner, u64}: run V sent 1, 4, the player's pid) */
+    uint32_t tid = (uint32_t)b[5] | (uint32_t)b[6] << 8 | (uint32_t)b[7] << 16 | (uint32_t)b[8] << 24;
+    uint32_t match = (uint32_t)b[9] | (uint32_t)b[10] << 8 | (uint32_t)b[11] << 16 | (uint32_t)b[12] << 24;
     uint32_t win = (uint32_t)b[13] | (uint32_t)b[14] << 8 | (uint32_t)b[15] << 16 | (uint32_t)b[16] << 24;
-    if ((int)match != t201_br.mine) { nex_log(s, 1, "201 bracket: a result for match %u, not the player's (%d): ignored", match, t201_br.mine); return; }
+    if ((int)match != t201_br.mine) { nex_log(s, 1, "201 bracket: a result for match %u (tourney %u), not the player's (%d): ignored", match, tid, t201_br.mine); return; }
     const char *force = getenv("SSBU_T201_RESULT");
     int won = force && !strcmp(force, "win") ? 1 : force && !strcmp(force, "lose") ? 0 : win == (uint32_t)t201_me.pid;
     int r = t201_round_of(t201_br.mine);
