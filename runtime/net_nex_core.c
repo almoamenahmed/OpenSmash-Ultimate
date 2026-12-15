@@ -1102,7 +1102,15 @@ static void tourney_event_maps(NexOut *o) {
     if (!tourney_rules_on()) { no_u32(o, 0); no_u32(o, 0); return; }
     no_u32(o, 5);
     tr_int(o, "amiibo", 0); tr_int(o, "operation_id", 1); tr_int(o, "spirits", 0); tr_int(o, "team", 0);
-    tr_int(o, "tournament_entry_max_seconds", (int64_t)tr_env("SSBU_TOURNEY_ENTRY_SECONDS", 60));
+    /* The game's wait for the opponents' stations before each match (the tourney manager's state 7, main+0x16c5520):
+     * it goes on once the stations in its match have connected, or after (this - 15) seconds (main+0x16c5594: a u16 less
+     * 15 compared unsigned, so 1..14 never time out; 0 reads as 60). With made-up opponents (SSBU_T201=auto) none ever
+     * connects: 60 made every match wait 45 s (run AJ); 16 waits ~1 s. */
+    const char *t201v = getenv("SSBU_T201");
+    unsigned long entry = tr_env("SSBU_TOURNEY_ENTRY_SECONDS", t201v && !strcmp(t201v, "auto") ? 16 : 60);
+    if (entry && entry < 15) entry = 15;
+    if (entry > 0xffff) entry = 0xffff;
+    tr_int(o, "tournament_entry_max_seconds", (int64_t)entry);
     int64_t st[64], sf[64], fi[128];
     int ns = tr_parse(getenv("SSBU_TOURNEY_STAGES"), st, sf, 64), nf = tr_parse(getenv("SSBU_TOURNEY_FIGHTERS"), fi, NULL, 128);
     no_u32(o, 3);
@@ -1463,8 +1471,9 @@ static void t201_bracket_start(NexServer *s) {
         t201_br.list[leaf + m][0] = t201_br.pid[2 * m]; t201_br.list[leaf + m][1] = t201_br.pid[2 * m + 1]; t201_br.len[leaf + m] = 2;
     }
     t201_br.mine = leaf;
-    t201_br.push_state = 0; t201_br.push_at = s->now + 5;
-    nex_log(s, 1, "201 bracket: %d players, %d rounds; the player in match %d; (1, 0) in 5 s", t201_br.players, t201_br.rounds, leaf);
+    unsigned long start = t201_env("SSBU_T201_START_SECONDS", 3);   /* (the waiting room's time before the bracket: was 5) */
+    t201_br.push_state = 0; t201_br.push_at = s->now + (double)start;
+    nex_log(s, 1, "201 bracket: %d players, %d rounds; the player in match %d; (1, 0) in %lu s", t201_br.players, t201_br.rounds, leaf, start);
 }
 static uint32_t t201_winner(int key) {   /* (a decided match's winner: the player along their path, else its first) */
     if (key && key == t201_br.lost_key)   /* (the match the player lost: the other one) */
