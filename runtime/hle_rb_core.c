@@ -48,6 +48,7 @@ int rb_page_cold(const void *p) { (void)p; return 0; }
 int net_match_on(void) { return 0; }
 void rb_shadow_note(u64 at, u64 size) { (void)at; (void)size; }
 int rb_net_fixed_clock(void) { return 0; }
+u64 rb_net_fixed_day(void) { return 0; }
 int rb_online_match_now(void) { return 0; }   /* (hle_online_delay.c) */
 int rb_net_fight_now(void) { return 0; }      /* (ipc_vi.c: low_latency's hold) */
 #include "net_ping.h"
@@ -1429,10 +1430,12 @@ int rb_slot_remote(u32 id) { return net_mode == 2 && net_local >= 0 && id < (u32
  * agreed for rollback, a room's with other players), every game reads the same time of day; at the menus alone the
  * real clock (the Spirit Board's timers, saves). SSBU_RB_FIXCLOCK=0: the real clock always. */
 int net_match_on(void);
+static int tourney_clock(void);
 int rb_net_fixed_clock(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("SSBU_RB_FIXCLOCK"); on = !(e && !strcmp(e, "0")); }
-    return on && net_match_on();
+    int t = tourney_clock();
+    return on && (t < 0 ? net_match_on() : t);
 }
 /* (an Online match: Quickplay, a Local Wireless room's) this PC's controller slot its own player picked its fighter
  * with - its panel's + 0x210 as the select screen left it, the game's own choice (a pad on player 2, the keyboard
@@ -5043,6 +5046,14 @@ int net_recent_peers(u32 *out, int max, u32 within_ms);   /* (net.h) */
 #define PAD_FRAME_CTRL 0x71052C50F0ull   /* (13.0.5: the pad frame controller's pointer; +0x8 its mode: hle_online_delay.c PAD_CTRL) */
 #define ARENA_MELEE 20     /* (a Battle Arena's match: set up by the ring's players' games as a Quickplay one is, its other
                             * players' games the Pia peers of the arena's gathering; its results go back to the arena) */
+/* (a Tourney's match, Online > Tourney: set up by both games from the tourney's gathering as a Quickplay one is, the
+ * other player's game the Pia peer; 2026-12-16 player log, a bracket through a relay: "a match of melee mode 24 (not an
+ * Online one ...)" and its 6-frame delay of the game's own netcode. SSBU_RB_TOURNEY=0: left to the game's netcode, as
+ * before) */
+#define TOURNEY_MELEE 24
+#define TOURNEY_PEERS_MS 5000   /* (the peers heard: a round's earlier opponent can be within 30 s, today's is heard now) */
+static int tourney_rb(void) { static int on = -1; if (on < 0) { const char *e = getenv("SSBU_RB_TOURNEY"); on = !(e && !strcmp(e, "0")); } return on; }
+static int online_melee_mode(u8 mode) { return mode == ONLINE_MELEE || mode == ARENA_MELEE || (mode == TOURNEY_MELEE && tourney_rb()); }
 #define ONLINE_WAIT_MS 15000.0
 #define ONLINE_WAIT_MAX_MS 45000.0   /* (the wait while the other game's rollback is heard: online_setup) */
 #define ONLINE_HEARD_MS 3000.0
@@ -5434,6 +5445,17 @@ int net_match_on(void) {
     u8 mode = ld8(MELEE_INFO);
     return (mode == ONLINE_MELEE || mode == ARENA_MELEE) && net_recent_peers(others, 8, 15000) > 0;
 }
+/* (FIXCLOCK, a Tourney match of rollback's) The Tourney sequence reads the clock for its event's window and its
+ * round timers, so the fixed November 2023 day would put the event years away. For a Tourney the clock is fixed
+ * only from the match's set-up to its fight's end (a sudden death's too), and to an afternoon of today's UTC day
+ * (rb_net_fixed_day, hle_env.c): the same on both games, inside the event's window. -1: not a Tourney; the usual rule. */
+static u64 tourney_day;          /* (UTC, the start of the set-up's day) */
+static int tourney_fights_at;    /* (S.fights at the set-up: the clock stays fixed until a fight has ended) */
+static int tourney_clock(void) {
+    if (!readable(MELEE_INFO, 1) || ld8(MELEE_INFO) != TOURNEY_MELEE) return -1;
+    return online_match && !online_lw && (S.in_fight || S.fights == tourney_fights_at);
+}
+u64 rb_net_fixed_day(void) { return tourney_clock() > 0 ? tourney_day : 0; }
 /* (outside a match of rollback's, a safe point: Online mode) every 250 ms a HERE message to each game this one's Pia
  * talks to now - from the matchmaking on, through the loading - so a game whose set-up came first waits for this one's
  * (online_setup). Nothing goes out while this game talks to no other. */
@@ -5708,7 +5730,7 @@ static void quit_watch_arm(void) {
         if (!(r && *r == '1') && !quit_notice_armed_for(online_hdr[0], online_lw)) {
             if (!online_lw && online_hdr[0] == ARENA_MELEE) quit_room_end_ms = now_ms();   /* (its session's end error: quit_errq_hook) */
             fprintf(stderr, "[rb] quit notice: no watch: %s's match (the room's session, not the match's, goes on after the fight)\n",
-                    online_lw ? "a Local Wireless room" : "a Battle Arena");
+                    online_lw ? "a Local Wireless room" : online_hdr[0] == TOURNEY_MELEE ? "a Tourney" : "a Battle Arena");
             return;
         }
     }
@@ -5770,8 +5792,16 @@ static int online_setup_try(u64 st) {
     u8 mode = ld8(MELEE_INFO);
     u32 ips[RBN_PLAYERS] = {0}, seen[8];
     int peers;
-    const char *what = mode == ARENA_MELEE ? "a Battle Arena match" : "an Online match";
-    if (mode != ONLINE_MELEE && mode != ARENA_MELEE) {
+    const char *what = mode == ARENA_MELEE ? "a Battle Arena match" : mode == TOURNEY_MELEE ? "a Tourney match" : "an Online match";
+    if (mode == TOURNEY_MELEE && !tourney_rb()) {
+        fprintf(stderr, "[rb] online: a Tourney match: SSBU_RB_TOURNEY=0: left to the game's own netcode\n");
+        return 0;
+    }
+    if (mode == TOURNEY_MELEE && room_tourney_now()) {   /* (SSBU_ROOM_TOURNEY, hle_net.c: a bracket's match need not be the other game's; no link) */
+        fprintf(stderr, "[rb] online: a Tourney match in a Local Wireless room (SSBU_ROOM_TOURNEY): left to the game's own netcode\n");
+        return 0;
+    }
+    if (!online_melee_mode(mode)) {
         /* (a Local Wireless room's match: set up by both games from the room's own, as an Online one is; the same
          * rollback, the room's other game the peer) */
         peers = lw_room_others(seen, 8);
@@ -5781,7 +5811,7 @@ static int online_setup_try(u64 st) {
             return 0;
         }
         what = "a Local Wireless room's match";
-    } else peers = net_recent_peers(seen, 8, 30000);
+    } else peers = net_recent_peers(seen, 8, mode == TOURNEY_MELEE ? TOURNEY_PEERS_MS : 30000);
     if (!readable(st, 0x460)) return 0;
     if (peers != 1) {
         fprintf(stderr, "[rb] online: %s with %d other players' games: left to the game's own netcode (rollback plays 2)\n", what, peers);
@@ -5862,7 +5892,8 @@ static int online_setup_try(u64 st) {
      * too many self-destructs. Only the players are local ones here. SSBU_RB_ONLINE_MODE=<n>, research: the fight set up
      * with melee mode n instead; 0, a local melee, plays alike but ends on a local results screen the Online scene never
      * leaves. A Local Wireless room's match: below) */
-    online_match = 1; online_lw = mode != ONLINE_MELEE && mode != ARENA_MELEE;
+    online_match = 1; online_lw = !online_melee_mode(mode);
+    tourney_fights_at = S.fights; tourney_day = (u64)time(NULL) / 86400 * 86400;
     /* (#181: a Local Wireless room's fight is set up as a local melee, mode 0. With the room's own mode, 1, two games with
      * the same pads split on a fighter that had just used the C-stick: two games on one PC in a room, both players bots,
      * player 1's SSBU_RB_NET_BOT_CSTICK, SSBU_NET_SIM=70,0,5: DESYNC at logic frame 381 of the first match (player 1 in

@@ -2049,7 +2049,7 @@ int nex_t201_tag(NexServer *s, uint64_t pid, uint32_t game_mode, uint64_t *tag, 
 void nex_t201_tick(NexServer *s) {
     struct T201 *g = s->t201;
     if (!g) return;
-    double wait = t201_envf("SSBU_T201_REPORT_WAIT", 4), grace = t201_envf("SSBU_T201_GRACE", 30);
+    double wait = t201_envf("SSBU_T201_REPORT_WAIT", 12), grace = t201_envf("SSBU_T201_GRACE", 30);
     for (T201Tourney *t = g->list, *nx; t; t = nx) {
         nx = t->next;
         if (t->phase == T201_FILLING) {

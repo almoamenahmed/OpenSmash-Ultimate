@@ -146,7 +146,8 @@ int test_fixed_clock(u64 lr);   /* (hle_fight_test.c) SSBU_FIXED_SEED: a clock r
  * enter the simulation (Smashville's time of day: hour, minute, day), so two PCs with other clocks or zones went out
  * of sync on that stage. SSBU_RB_FIXCLOCK=0: the real clock, as before. */
 int rb_net_fixed_clock(void);
-#define NET_FIXED_TIME (FIXED_TIME + 50400ull)   /* (a day's afternoon, the same on every PC) */
+u64 rb_net_fixed_day(void);   /* (hle_rb_core.c: a Tourney match's day, else 0) */
+#define NET_FIXED_TIME (rb_net_fixed_day() ? rb_net_fixed_day() + 50400ull : FIXED_TIME + 50400ull)   /* (a day's afternoon, the same on every PC) */
 static u64 time_now(Cpu *c) {
     if (test_fixed_clock(c->x[30])) return FIXED_TIME;
     return rb_net_fixed_clock() ? NET_FIXED_TIME : (u64)time(NULL);
