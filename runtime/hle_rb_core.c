@@ -5795,7 +5795,7 @@ static int online_setup(u64 st) {
  * (STAGE_CHOICES' entry, STAGE_CHOICE_INDEX; +0 ui_stage id 0x69 << 56 | hash40("ui_stage_<name>"), +8 the form, 0
  * normal), which the same set-up reads right after the players' records to write the match block's stage (+0x420) -
  * SSBU_DEBUG_MATCH's way (hle_fight_test.c). The event's own stage list (net_nex_core.c) is not followed as asked yet.
- * SSBU_TOURNEY_STAGE: "fd" (the default: Final Destination), "off" (the game's own pick). Every game of a match must
+ * SSBU_TOURNEY_STAGE: "fd" (the default: Final Destination, the choice and the match block's stage id), "off" (the game's own pick). Every game of a match must
  * do the same: the stage is not one of the rules rollback sends. */
 #define TOURNEY_STAGE_CHOICES 0x710530a7c0ull
 #define TOURNEY_STAGE_INDEX 0x710530a968ull
@@ -5808,12 +5808,12 @@ static void tourney_stage_force(void) {
     u64 e = TOURNEY_STAGE_CHOICES + 0x20ull * (cur < 3 ? cur : 0);
     if (!readable(e, 0x20)) return;
     u32 block = readable(MELEE_INFO + 0x420, 4) ? ld32(MELEE_INFO + 0x420) : 0xffffffffu;
-    int force = v && !strcmp(v, "force");
+    int force = !v || !*v || !strcmp(v, "force") || !strcmp(v, "fd");   /* (the default) */
     fprintf(stderr, "[rb] online: a Tourney match: the stage choice %u was %#llx form %u, the match block's stage id %#x: Final Destination%s (SSBU_TOURNEY_STAGE=off: the game's own)\n",
             cur, (unsigned long long)ld64(e), ld32(e + 8), block, force ? ", the match block's too (SSBU_TOURNEY_STAGE=force)" : "");
     st64(e, UI_STAGE_END);
     st32(e + 8, 0);
-    if (force && block != 0xffffffffu) st32(MELEE_INFO + 0x420, 0x3);   /* (a test: the stage id alone, Final Destination's) */
+    if (force && block != 0xffffffffu) st32(MELEE_INFO + 0x420, 0x3);   /* (the stage id alone, Final Destination's: 2026-12-20, two windows and three more players, every match on it) */
 }
 int room_tourney_now(void);   /* (hle_net.c: SSBU_ROOM_TOURNEY) */
 static int online_setup_try(u64 st) {

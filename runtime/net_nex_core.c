@@ -1572,7 +1572,8 @@ static const char *t201_status(const T201Me *me, NexOut *out, char *how, size_t 
  * bracket: everyone who joins the same event (and lobby part) in one bracket of SSBU_T201_PLAYERS (8) slots; it starts
  * full, or SSBU_T201_FILL_SECONDS (30; 0: never) after the first join with made-up players in the empty slots, seeded by
  * SSBU_T201_SEED: order|together (the real players in join order in the first slots: they meet early), apart (spread:
- * they meet as late as can be). */
+ * they meet as late as can be), shuffle (the real players in the first slots as together, in a random order: random
+ * first-round pairs; the same order for the same roster, so the bracket seen while filling is the one that starts). */
 static int t201_round_of(const T201Tourney *t, int key) { int d = 0; while (key >> (d + 1)) d++; return t->rounds - 1 - d; }
 static int t201_lo(const T201Tourney *t, int r) { return 1 << (t->rounds - 1 - r); }   /* (round r's keys: lo .. 2 lo - 1) */
 static T201Player *t201_player(T201Tourney *t, uint32_t pid) {   /* (a real player of t, even one gone elsewhere) */
@@ -1601,16 +1602,29 @@ static int t201_bracket_ok(NexServer *s, int log) {
 static void t201_seed(const T201Tourney *t, uint32_t *slot) {
     for (int i = 0; i < t->size; i++) slot[i] = 0;
     const char *how = getenv("SSBU_T201_SEED");
-    int apart = !t->is_auto && how && !strcmp(how, "apart");
+    int apart = !t->is_auto && how && !strcmp(how, "apart"), shuffle = !t->is_auto && how && !strcmp(how, "shuffle");
     int bits = 0;
     while ((1 << bits) < t->size) bits++;
-    for (int i = 0; i < t->np && i < t->size; i++) {
+    int ord[64], n = t->np < t->size ? t->np : t->size;
+    if (n > 64) n = 64;
+    for (int i = 0; i < n; i++) ord[i] = i;
+    if (shuffle) {   /* (by a hash of this server's random salt, the tourney and each pid: a join never reorders the others') */
+        static uint64_t salt;
+        if (!salt) salt = ((uint64_t)time(NULL) * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)clock() << 20) ^ (uint64_t)(uintptr_t)&salt;
+        uint64_t key[64];
+        for (int i = 0; i < n; i++) {
+            uint64_t z = salt ^ ((uint64_t)t->tid << 32) ^ t->p[i].pid;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull; z = (z ^ (z >> 27)) * 0x94d049bb133111ebull; key[i] = z ^ (z >> 31);
+        }
+        for (int i = 1; i < n; i++) { int x = ord[i], j = i; while (j > 0 && key[ord[j - 1]] > key[x]) { ord[j] = ord[j - 1]; j--; } ord[j] = x; }
+    }
+    for (int i = 0; i < n; i++) {
         int at = i;
         if (apart) {   /* (bit-reversed: 0, 4, 2, 6, 1, ... of 8 - the first two meet in the final, four in the semis) */
             at = 0;
             for (int b = 0; b < bits; b++) if (i >> b & 1) at |= 1 << (bits - 1 - b);
         }
-        slot[at] = t->p[i].pid;
+        slot[at] = t->p[ord[i]].pid;
     }
     for (int i = 0; i < t->size; i++) if (!slot[i]) slot[i] = T201_FAKE + (uint32_t)i;
 }
