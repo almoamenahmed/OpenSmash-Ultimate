@@ -1103,7 +1103,7 @@ static int tourney_event_kinds(const char *v, uint32_t *kinds, int max) {
  * the event's Map<String, Variant> (A) and Map<String, List<Variant>> (B), each period's two of the same (C, D). Every
  * scalar the parser reads is overwritten (a key left out is 0, not the menu's default) and its list buffer is not
  * cleared between keys, so each list key is sent, empty or not. Integers: Variant 1 (s64).
- * SSBU_TOURNEY_STOCK (3), SSBU_TOURNEY_TIME (420 s), SSBU_TOURNEY_MELEE_RULE (1, a guess: stock), SSBU_TOURNEY_HP (150),
+ * SSBU_TOURNEY_STOCK (3), SSBU_TOURNEY_TIME (420 s), SSBU_TOURNEY_SUDDENDEATH (0: off; 1 on), SSBU_TOURNEY_MELEE_RULE (1, a guess: stock), SSBU_TOURNEY_HP (150),
  * SSBU_TOURNEY_STAGES: "id[:form],..." the stage list (form 0 normal, 1 Battlefield, 2 Omega; the ids' numbering is not
  * known yet: unset, none sent), SSBU_TOURNEY_FIGHTERS: "id,..." fighter_flags (unset: none). */
 static unsigned long tr_env(const char *name, unsigned long dflt) {
@@ -1157,7 +1157,7 @@ static void tourney_period_maps(NexOut *o) {
     no_u32(o, 19);
     tr_int(o, "body_option", 0); tr_int(o, "body_size", 0); tr_int(o, "camera", 0); tr_int(o, "charge", 0);
     tr_int(o, "defence_reaction", 10); tr_int(o, "drop_bomb", 0); tr_int(o, "head_option", 0);
-    tr_int(o, "hp", (int64_t)tr_env("SSBU_TOURNEY_HP", 150)); tr_int(o, "is_suddendeath", 1);
+    tr_int(o, "hp", (int64_t)tr_env("SSBU_TOURNEY_HP", 150)); tr_int(o, "is_suddendeath", (int64_t)tr_env("SSBU_TOURNEY_SUDDENDEATH", 0));
     tr_int(o, "item_appear", 0); tr_int(o, "melee_kind", (int64_t)tr_env("SSBU_TOURNEY_MELEE_KIND", 0));
     tr_int(o, "melee_rule", (int64_t)tr_env("SSBU_TOURNEY_MELEE_RULE", 1)); tr_int(o, "scaledown_stage", 1);
     tr_int(o, "speed", 0); tr_int(o, "stage_gimmick", 0); tr_int(o, "state_option", 0);
