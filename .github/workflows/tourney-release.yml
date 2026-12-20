@@ -9,8 +9,10 @@
 # leaves it as an artifact.
 name: Tourney release
 
+# (a push to the branch "tourney" publishes: the tag tourney-v<n> is made here, <n> from tools/tourney_version.txt)
 on:
   push:
+    branches: [tourney]
     tags: ['tourney-v*']
   workflow_dispatch:
 
@@ -100,8 +102,12 @@ jobs:
       - name: Assemble OpenSmash-Tourney.zip
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME}"
-          case "$GITHUB_REF" in refs/tags/*) ;; *) version="tourney-dev-$(git rev-parse --short HEAD)" ;; esac
+          case "$GITHUB_REF" in
+            refs/tags/*) version="${GITHUB_REF_NAME}" ;;
+            refs/heads/tourney) version="tourney-v$(tr -d ' \r\n' < tools/tourney_version.txt)" ;;
+            *) version="tourney-dev-$(git rev-parse --short HEAD)" ;;
+          esac
+          echo "TOURNEY_TAG=$version" >> "$GITHUB_ENV"
           pkg="$RUNNER_TEMP/pkg"
           mkdir -p "$pkg/tourney"
           for f in "Install Tourney.bat" "Uninstall Tourney.bat" "Tourney Server.bat"; do
@@ -152,17 +158,17 @@ jobs:
             ${{ runner.temp }}/SHA256SUMS
 
       - name: Release
-        if: startsWith(github.ref, 'refs/tags/tourney-v')
+        if: startsWith(github.ref, 'refs/tags/tourney-v') || github.ref == 'refs/heads/tourney'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd "$RUNNER_TEMP"
           # (a re-run of the job for the same tag: the release is there already, its files replaced)
-          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --clobber OpenSmash-Tourney.zip SHA256SUMS
+          if gh release view "${TOURNEY_TAG}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+            gh release upload "${TOURNEY_TAG}" --repo "${GITHUB_REPOSITORY}" --clobber OpenSmash-Tourney.zip SHA256SUMS
             exit 0
           fi
-          gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --title "Tourney ${GITHUB_REF_NAME#tourney-v}" --latest \
+          gh release create "${TOURNEY_TAG}" --repo "${GITHUB_REPOSITORY}" --title "Tourney ${TOURNEY_TAG#tourney-v}" --target "${GITHUB_SHA}" --latest \
             --notes "Tourney mode for OpenSmash installed with its launcher (commit ${GITHUB_SHA}).
           Download OpenSmash-Tourney.zip, unzip it, double-click Install Tourney.bat. Then start OpenSmash as usual, join the room, Online > Tourney.
           Always the newest: https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/OpenSmash-Tourney.zip" \
