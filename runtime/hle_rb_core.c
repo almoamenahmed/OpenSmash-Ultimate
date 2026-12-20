@@ -5487,7 +5487,12 @@ static double here_quiet_until;   /* (this game's set-up left the match to the g
  * last heard 0.6 s after the fight's end" on each game, at the same match). Silence there says nothing of a quit.
  * mode: the set-up's melee mode; room: a Local Wireless room's match. */
 #define QUIT_NOTICE_ONLINE_MELEE 14
-static int quit_notice_armed_for(int mode, int room) { return !room && mode == QUIT_NOTICE_ONLINE_MELEE; }
+#define QUIT_NOTICE_TOURNEY_MELEE 24   /* (an Online > Tourney match: a 1-on-1 session of its own as Quickplay's; with rollback
+                                        * the later game queued -989 after every fight (2026-12-20 tourney logs), and left the
+                                        * bracket for it - the same end as Quickplay's, so the same watch and drop) */
+static int quit_notice_armed_for(int mode, int room, int rb) {   /* (rb: a rollback fight's end; a Tourney's own-netcode fight may end its session as a Battle Arena's) */
+    return !room && (mode == QUIT_NOTICE_ONLINE_MELEE || (rb && mode == QUIT_NOTICE_TOURNEY_MELEE));
+}
 
 /* (0.6.2) The silence of a fight of the game's own netcode (#686, no rollback): it must begin within this of the fight's
  * end. Its results are not mirrored between the games, so the other game leaving its results first (its player pressed on)
@@ -5661,7 +5666,7 @@ static void quit_held_tick(Cpu *c) {   /* (the game's thread, each frame end) */
     quit_held_n = k;
     ReleaseSRWLockExclusive(&quit_lock);
     for (int j = 0; j < m; j++) {
-        const char *why = qpd[j] ? "dropped: a Quickplay rollback match both games ended normally at the same frame (the other game up, its LEFT heard; SSBU_RB_QP_END_DROP)"
+        const char *why = qpd[j] ? "dropped: a Quickplay or Tourney rollback match both games ended normally at the same frame (the other game up, its LEFT heard; SSBU_RB_QP_END_DROP)"
                         : act[j] == QUIT_HELD_DROP ? "dropped: \"Opponent disconnected\" shown (SSBU_QUIT_NOERR)" : "queued now, as the game would have (the notice given up, the other game heard again, or no decision in time)";
         fprintf(stderr, "[rb] quit notice: the held error (code %d, w2 %u, w3 %u, held %.2f s, thread %lu; this thread %lu): %s\n", e[j].code, (unsigned)e[j].w2, (unsigned)e[j].w3,
                 (now - e[j].at) / 1000, (unsigned long)e[j].tid, (unsigned long)GetCurrentThreadId(), why);
@@ -5727,7 +5732,7 @@ static void quit_watch_arm(void) {
     {   /* (0.6.2) Quickplay only: in a Battle Arena or a Local Wireless room both games fall silent to each other after every
          * normal end (QUIT_NOTICE_062 quit_notice_armed_for). SSBU_QUIT_NOTICE_ROOMS=1: watched there too, as 0.6.0/0.6.1. */
         const char *r = getenv("SSBU_QUIT_NOTICE_ROOMS");
-        if (!(r && *r == '1') && !quit_notice_armed_for(online_hdr[0], online_lw)) {
+        if (!(r && *r == '1') && !quit_notice_armed_for(online_hdr[0], online_lw, 1)) {
             if (!online_lw && online_hdr[0] == ARENA_MELEE) quit_room_end_ms = now_ms();   /* (its session's end error: quit_errq_hook) */
             fprintf(stderr, "[rb] quit notice: no watch: %s's match (the room's session, not the match's, goes on after the fight)\n",
                     online_lw ? "a Local Wireless room" : online_hdr[0] == TOURNEY_MELEE ? "a Tourney" : "a Battle Arena");
@@ -5757,7 +5762,7 @@ static void quit_watch_arm_gn(void) {
     if (n != 1) { fprintf(stderr, "[rb] quit notice: no watch: %d other games heard at this fight's end (the game's own netcode)\n", n); return; }
     {   const char *r = getenv("SSBU_QUIT_NOTICE_ROOMS");   /* (0.6.2: Quickplay only, as quit_watch_arm) */
         u8 mode = ld8(MELEE_INFO);
-        if (!(r && *r == '1') && !quit_notice_armed_for(mode, 0)) {
+        if (!(r && *r == '1') && !quit_notice_armed_for(mode, 0, 0)) {
             fprintf(stderr, "[rb] quit notice: no watch: a match of melee mode %u (a Battle Arena's or a room's: the room goes on after the fight)\n", mode);
             return;
         }
@@ -5802,10 +5807,13 @@ static void tourney_stage_force(void) {
     u32 cur = ld32(TOURNEY_STAGE_INDEX);
     u64 e = TOURNEY_STAGE_CHOICES + 0x20ull * (cur < 3 ? cur : 0);
     if (!readable(e, 0x20)) return;
-    fprintf(stderr, "[rb] online: a Tourney match: the stage choice %u was %#llx form %u: Final Destination (SSBU_TOURNEY_STAGE=off: the game's own)\n",
-            cur, (unsigned long long)ld64(e), ld32(e + 8));
+    u32 block = readable(MELEE_INFO + 0x420, 4) ? ld32(MELEE_INFO + 0x420) : 0xffffffffu;
+    int force = v && !strcmp(v, "force");
+    fprintf(stderr, "[rb] online: a Tourney match: the stage choice %u was %#llx form %u, the match block's stage id %#x: Final Destination%s (SSBU_TOURNEY_STAGE=off: the game's own)\n",
+            cur, (unsigned long long)ld64(e), ld32(e + 8), block, force ? ", the match block's too (SSBU_TOURNEY_STAGE=force)" : "");
     st64(e, UI_STAGE_END);
     st32(e + 8, 0);
+    if (force && block != 0xffffffffu) st32(MELEE_INFO + 0x420, 0x3);   /* (a test: the stage id alone, Final Destination's) */
 }
 int room_tourney_now(void);   /* (hle_net.c: SSBU_ROOM_TOURNEY) */
 static int online_setup_try(u64 st) {

@@ -917,13 +917,46 @@ static void ts_watch_kick(void) {
     fprintf(stderr, "[tourney] watching: round %d pushed, the status still at %d: the manager's pending byte set (it polls)\n", R, D);
     fflush(stderr);
 }
-static void ts_kick_frame(Cpu *c, const u64 args[8], void *ctx) { (void)c; (void)args; (void)ctx; ts_watch_kick(); }
+/* (a Tourney's stage: Final Destination) While the Tourney sequence is up, the stage screen's choice in use (13.0.5
+ * 0x710530a7c0, three entries of 0x20 bytes, the index at 0x710530a968: + 0 ui_stage id, + 8 the form) is kept at
+ * ui_stage_end in its normal form, so the stage the sequence takes for its match is Final Destination: the event's stage
+ * list is not followed as sent, and at the match's set-up (hle_rb_core.c tourney_stage_force) the stage was already in the
+ * match block (2026-12-20 logs: the choice there named the stage the fight was on). Written only when it differs, and the
+ * same on every game. SSBU_TOURNEY_STAGE=off: the game's own pick. */
+static void ts_stage_keep(void) {
+    static int off = -1;
+    static u64 told_T;
+    if (off < 0) { const char *e = getenv("SSBU_TOURNEY_STAGE"); off = e && (!strcmp(e, "off") || !strcmp(e, "0")); }
+    u64 T = ts_T;
+    if (off || !T || tw_rd(T, 8) != rt_module_main.base + 0x50b94b8) return;
+    u64 base = rt_module_main.base;
+    u32 cur = (u32)tw_rd(base + 0x530a968, 4);
+    u64 e = base + 0x530a7c0 + 0x20ull * (cur < 3 ? cur : 0);
+    u64 id = tw_rd(e, 8), end = 0x6900000c40bf5050ull;   /* (0x69 << 56 | hash40("ui_stage_end")) */
+    u32 form = (u32)tw_rd(e + 8, 4);
+    {   /* (to learn where a Tourney's stage is decided: the match block's stage id and this choice, logged as they change) */
+        static u64 was_id; static u32 was_block = 0xfffffffeu; static int said;
+        u32 block = (u32)tw_rd(base + 0x52c51b0 + 0x420, 4);
+        if ((block != was_block || id != was_id) && said < 60) {
+            said++;
+            fprintf(stderr, "[tourney] stage: the match block's stage id %#x, the choice %u %#llx form %u\n", block, cur, (unsigned long long)id, form);
+            fflush(stderr);
+        }
+        was_block = block; was_id = id;
+    }
+    if (!(id >> 56 == 0x69) || (id == end && form == 0)) return;
+    st64(e, end); st32(e + 8, 0);
+    static int n;
+    if (told_T != T || n < 20) { told_T = T; n++; fprintf(stderr, "[tourney] stage: the choice %u was %#llx form %u: Final Destination kept there while the Tourney is up (SSBU_TOURNEY_STAGE=off: the game's own)\n", cur, (unsigned long long)id, form); fflush(stderr); }
+}
+static void ts_kick_frame(Cpu *c, const u64 args[8], void *ctx) { (void)c; (void)args; (void)ctx; ts_stage_keep(); ts_watch_kick(); }
 static void ts_poll(Cpu *c, const u64 args[8], void *ctx) {
     (void)c; (void)args; (void)ctx;
     static char last[4096];
     static u64 frame;
     char line[4096], sc[32];
     frame++;
+    ts_stage_keep();
     ts_watch_kick();
     ts_line(line, sizeof line);
     if (strcmp(line, last)) {
@@ -1019,8 +1052,7 @@ static void tourney_watch_install(void) {
 }
 /* (the default, no probe) An eliminated player's bracket moves on (ts_watch_kick): its hooks alone, nothing logged. */
 static void tourney_kick_install(void) {
-    const char *k = getenv("SSBU_TOURNEY_WATCH_KICK");
-    if ((k && !strcmp(k, "0")) || !tourney_room_set()) return;
+    if (!tourney_room_set()) return;   /* (installed for the stage keep too: SSBU_TOURNEY_WATCH_KICK=0 turns off the kick alone, ts_watch_kick) */
     ts5_orig = rt_hook_function(rt_module_main.base + 0x22defb0, rt_native(ts5_hook, "sequence slot 5 (Tourney watch)"));
     ts12_orig = rt_hook_function(rt_module_main.base + 0x2387c70, rt_native(ts12_hook, "tourney sequence slot 12 (Tourney watch)"));
     int framed = (ts5_orig || ts12_orig) && frame_hook_add(FRAME_HOOK_END, 298, NULL, ts_kick_frame, NULL);
