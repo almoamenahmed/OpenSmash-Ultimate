@@ -1,0 +1,169 @@
+# OpenSmash-Tourney.zip: tourney mode (Online > Tourney: the in-game game server and its bracket, the relay tunnel,
+# rollback in tourney matches) for an OpenSmash installed with its launcher, without rebuilding the game. As
+# runtime-release.yml: the runtime of this branch, built with --game-dll on tools/mac/boottest's made-up game (nothing in
+# it comes from the game) for both instruction sets, which a player's build\ssbu_game.dll then loads. But built with
+# SSBU_BUILD_COMMIT_CHECK=0: its commit marker is left unwritten, so the launcher goes by the files' dates
+# (tools/build_commit.py reason, OpenSmash.Core/BuildCommit.cs Behind) and does not take the dropped-in exe for a build
+# that is behind its sources; tools/tourney_install.ps1 dates it after them. A tag tourney-v<n> publishes the zip as the latest
+# release, so .../releases/latest/download/OpenSmash-Tourney.zip stays the link to give; a workflow_dispatch run only
+# leaves it as an artifact.
+name: Tourney release
+
+on:
+  push:
+    tags: ['tourney-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  runtime:
+    name: runtime (windows, ${{ matrix.isa }})
+    strategy:
+      fail-fast: false
+      matrix:
+        isa: [avx2, x86-64-v2]
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      SSBU_ISA: ${{ matrix.isa }}
+      SSBU_BUILD_COMMIT_CHECK: '0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      # SDL3 3.4.18's VC package (the SHA-256 tools/install_opensmash.ps1 pins), as runtime-release.yml
+      - name: Windows packages
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force deps | Out-Null
+          $zip = 'deps\SDL3-devel-3.4.18-VC.zip'
+          Invoke-WebRequest -Uri 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-devel-3.4.18-VC.zip' `
+            -OutFile $zip -MaximumRetryCount 3
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '78d84602ae616cfe26b33a73b7d3b9b6b56e8a6650e53d92c9c6ca938f747acd') {
+            throw "$zip does not match its SHA-256"
+          }
+          Expand-Archive -LiteralPath $zip -DestinationPath deps\SDL3-extract
+          $inner = Get-ChildItem -LiteralPath deps\SDL3-extract -Directory |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'include\SDL3\SDL_gamepad.h') } | Select-Object -First 1
+          if (-not $inner) { throw "$zip does not hold include\SDL3" }
+          Move-Item -LiteralPath $inner.FullName -Destination deps\SDL3
+
+      # the build's own check: the runtime compiled and linked as a --game-dll program, and that program started
+      # only to load the made-up game's library (ssbu --game-library)
+      - name: Compile, link and check
+        run: python tools/dev/runtime_compile_check.py --tree "${{ runner.temp }}/made-up game" --game-dll
+
+      # (the point of SSBU_BUILD_COMMIT_CHECK=0 here: a commit written into it would make the launcher rebuild)
+      - name: Commit marker left unwritten
+        shell: pwsh
+        run: |
+          $exe = Join-Path '${{ runner.temp }}' 'made-up game\build\ssbu.exe'
+          python -c "import sys; sys.path.insert(0, 'tools'); import build_commit; c, _ = build_commit.read(sys.argv[1]); print('marker:', repr(c)); sys.exit(0 if c == '' else 1)" $exe
+          if ($LASTEXITCODE -ne 0) { throw 'ssbu.exe says a commit (or has no marker): the launcher would not keep it' }
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $build = Join-Path '${{ runner.temp }}' 'made-up game\build'
+          $out = Join-Path '${{ runner.temp }}' 'tourney\${{ matrix.isa }}'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          foreach ($f in 'ssbu.exe', 'SDL3.dll', 'isa.txt') {
+            $p = Join-Path $build $f
+            if (-not (Test-Path -LiteralPath $p)) { throw "no $f was built" }
+            Copy-Item -LiteralPath $p -Destination $out
+          }
+          if ((Get-Content -LiteralPath (Join-Path $out 'isa.txt') -TotalCount 1).Trim() -ne '${{ matrix.isa }}') { throw 'isa.txt is not ${{ matrix.isa }}' }
+          Set-Content -LiteralPath (Join-Path $out 'commit.txt') -Value (git rev-parse HEAD).Trim() -NoNewline
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tourney-${{ matrix.isa }}
+          path: ${{ runner.temp }}/tourney/${{ matrix.isa }}/
+
+  zip:
+    needs: runtime
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      # Install Tourney.bat, Uninstall Tourney.bat, Tourney Server.bat, README.txt, tourney\install.ps1,
+      # tourney\version.txt, tourney\<isa>\{ssbu.exe,SDL3.dll,isa.txt,commit.txt}
+      - name: Assemble OpenSmash-Tourney.zip
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          case "$GITHUB_REF" in refs/tags/*) ;; *) version="tourney-dev-$(git rev-parse --short HEAD)" ;; esac
+          pkg="$RUNNER_TEMP/pkg"
+          mkdir -p "$pkg/tourney"
+          for f in "Install Tourney.bat" "Uninstall Tourney.bat" "Tourney Server.bat"; do
+            sed 's/\r*$/\r/' "launchers/$f" > "$pkg/$f"
+          done
+          sed 's/\r*$/\r/' tools/tourney_install.ps1 > "$pkg/tourney/install.ps1"
+          printf '%s\r\n' "$version" > "$pkg/tourney/version.txt"
+          for isa in avx2 x86-64-v2; do
+            mkdir -p "$pkg/tourney/$isa"
+            for f in ssbu.exe SDL3.dll isa.txt commit.txt; do
+              test -f "dist/tourney-$isa/$f" || { echo "dist/tourney-$isa/$f is missing"; exit 1; }
+              cp "dist/tourney-$isa/$f" "$pkg/tourney/$isa/"
+            done
+          done
+          sed 's/\r*$/\r/' > "$pkg/README.txt" <<EOF
+          OpenSmash tourney mode ($version): Online > Tourney with a bracket, played in your usual private room.
+          For an OpenSmash installed with its launcher (OpenSmash.exe).
+
+          Install
+            1. Close the game. Unzip this anywhere (e.g. Downloads).
+            2. Double-click "Install Tourney.bat". It finds your OpenSmash (or asks for its folder),
+               keeps your current game files in build\pre-tourney, and checks the new ones fit.
+
+          Play
+            Start OpenSmash as usual, join the room, then Online > Tourney.
+            Only the organizer runs "Tourney Server.bat" (it hosts the tourney for the room).
+            Open Online > Tourney after the organizer's game is in the room (else it says "not active":
+            back out and enter again).
+
+          Uninstall
+            Double-click "Uninstall Tourney.bat": your original files come back.
+
+          After an OpenSmash update, run "Install Tourney.bat" again. If it says the tourney build
+          does not fit your version, nothing changed: wait for a new tourney zip.
+          EOF
+          cd "$pkg"
+          zip -r -X "$RUNNER_TEMP/OpenSmash-Tourney.zip" .
+          cd "$RUNNER_TEMP"
+          sha256sum OpenSmash-Tourney.zip > SHA256SUMS
+          cat SHA256SUMS
+          unzip -l OpenSmash-Tourney.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenSmash-Tourney
+          path: |
+            ${{ runner.temp }}/OpenSmash-Tourney.zip
+            ${{ runner.temp }}/SHA256SUMS
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/tourney-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          # (a re-run of the job for the same tag: the release is there already, its files replaced)
+          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --clobber OpenSmash-Tourney.zip SHA256SUMS
+            exit 0
+          fi
+          gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --title "Tourney ${GITHUB_REF_NAME#tourney-v}" --latest \
+            --notes "Tourney mode for OpenSmash installed with its launcher (commit ${GITHUB_SHA}).
+          Download OpenSmash-Tourney.zip, unzip it, double-click Install Tourney.bat. Then start OpenSmash as usual, join the room, Online > Tourney.
+          Always the newest: https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/OpenSmash-Tourney.zip" \
+            OpenSmash-Tourney.zip SHA256SUMS
