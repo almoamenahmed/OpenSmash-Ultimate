@@ -85,19 +85,8 @@ __attribute__((constructor(101))) static void tourney_server_defaults(void) {
                                           {"SSBU_T201_FILL_SECONDS", "60"}};
     char said[512] = "";
     for (size_t i = 0; i < sizeof vars / sizeof *vars; i++) env_default(vars[i][0], vars[i][1], said, sizeof said);
-    /* The stage list: ui_stage_db save_no ids (Battlefield 1, Final Destination 3, Yoshi's Story 7, Lylat Cruise 39,
-     * Pokemon Stadium 2 40, Smashville 44, Kalos 79, Town and City 85, Hollow Bastion 114), each in one form:
-     * SSBU_TOURNEY_STAGE_FORM (2: Omega, as the stage select's 0 normal / 1 Battlefield / 2 Omega; a guess - the
-     * engine's own order is 0 normal / 1 Omega / 2 Battlefield, so 1 if the stages come out with platforms). */
-    const char *form = getenv("SSBU_TOURNEY_STAGE_FORM");
-    if (!form || !*form || strspn(form, "0123456789") != strlen(form) || strlen(form) > 3) form = "2";
-    static const int stages[] = {1, 3, 7, 39, 40, 44, 79, 85, 114};
-    char list[128] = "";
-    for (size_t i = 0; i < sizeof stages / sizeof *stages; i++) {
-        size_t at = strlen(list);
-        snprintf(list + at, sizeof list - at, "%s%d:%s", i ? "," : "", stages[i], stages[i] == 3 ? "0" : form);   /* (Final Destination: no Omega of its own, flat as it is) */
-    }
-    env_default("SSBU_TOURNEY_STAGES", list, said, sizeof said);
+    /* (no stage list: the game did not follow one - Green Greens came off a list without it, 2026-12-20; each game
+     * sets the stage itself instead, hle_rb_core.c tourney_stage_force) */
     fprintf(stderr, "[tourney] SSBU_TOURNEY_SERVER=1: this game serves the room's Tourney; implied: %s\n", said[0] ? said : "nothing (all set already)");
 }
 

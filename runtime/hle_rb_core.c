@@ -5786,6 +5786,27 @@ static int online_setup(u64 st) {
     if (!ok) here_quiet_until = now_ms() + 60000.0;
     return ok;
 }
+/* (a Tourney match) The stage, set by every game alike as the match is set up: the stage screen's choice in use
+ * (STAGE_CHOICES' entry, STAGE_CHOICE_INDEX; +0 ui_stage id 0x69 << 56 | hash40("ui_stage_<name>"), +8 the form, 0
+ * normal), which the same set-up reads right after the players' records to write the match block's stage (+0x420) -
+ * SSBU_DEBUG_MATCH's way (hle_fight_test.c). The event's own stage list (net_nex_core.c) is not followed as asked yet.
+ * SSBU_TOURNEY_STAGE: "fd" (the default: Final Destination), "off" (the game's own pick). Every game of a match must
+ * do the same: the stage is not one of the rules rollback sends. */
+#define TOURNEY_STAGE_CHOICES 0x710530a7c0ull
+#define TOURNEY_STAGE_INDEX 0x710530a968ull
+#define UI_STAGE_END 0x6900000c40bf5050ull   /* (0x69 << 56 | hash40("ui_stage_end"): SSBU_DEBUG_MATCH's stage=end, stage id 0x3) */
+static void tourney_stage_force(void) {
+    const char *v = getenv("SSBU_TOURNEY_STAGE");
+    if (v && (!strcmp(v, "off") || !strcmp(v, "0"))) { fprintf(stderr, "[rb] online: a Tourney match: SSBU_TOURNEY_STAGE=off: the game's own stage\n"); return; }
+    if (!readable(TOURNEY_STAGE_INDEX, 4)) return;
+    u32 cur = ld32(TOURNEY_STAGE_INDEX);
+    u64 e = TOURNEY_STAGE_CHOICES + 0x20ull * (cur < 3 ? cur : 0);
+    if (!readable(e, 0x20)) return;
+    fprintf(stderr, "[rb] online: a Tourney match: the stage choice %u was %#llx form %u: Final Destination (SSBU_TOURNEY_STAGE=off: the game's own)\n",
+            cur, (unsigned long long)ld64(e), ld32(e + 8));
+    st64(e, UI_STAGE_END);
+    st32(e + 8, 0);
+}
 int room_tourney_now(void);   /* (hle_net.c: SSBU_ROOM_TOURNEY) */
 static int online_setup_try(u64 st) {
     online_forget("a new match set-up");
@@ -5793,6 +5814,7 @@ static int online_setup_try(u64 st) {
     u32 ips[RBN_PLAYERS] = {0}, seen[8];
     int peers;
     const char *what = mode == ARENA_MELEE ? "a Battle Arena match" : mode == TOURNEY_MELEE ? "a Tourney match" : "an Online match";
+    if (mode == TOURNEY_MELEE) tourney_stage_force();
     if (mode == TOURNEY_MELEE && !tourney_rb()) {
         fprintf(stderr, "[rb] online: a Tourney match: SSBU_RB_TOURNEY=0: left to the game's own netcode\n");
         return 0;
