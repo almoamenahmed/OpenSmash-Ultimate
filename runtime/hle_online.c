@@ -81,7 +81,8 @@ __attribute__((constructor(101))) static void tourney_server_defaults(void) {
     const char *v = getenv("SSBU_TOURNEY_SERVER");
     if (!v || !*v || !strcmp(v, "0")) return;
     static const char *const vars[][2] = {{"SSBU_NEX_SERVE", "1"}, {"SSBU_T201", "bracket"}, {"SSBU_TOURNEY_EVENTS", "3"},
-                                          {"SSBU_TOURNEY_RULES", "1"}, {"SSBU_T201_SEED", "together"}, {"SSBU_TOURNEY_DATES", "near"}};
+                                          {"SSBU_TOURNEY_RULES", "1"}, {"SSBU_T201_SEED", "together"}, {"SSBU_TOURNEY_DATES", "near"},
+                                          {"SSBU_T201_FILL_SECONDS", "60"}};
     char said[256] = "";
     for (size_t i = 0; i < sizeof vars / sizeof *vars; i++) env_default(vars[i][0], vars[i][1], said, sizeof said);
     fprintf(stderr, "[tourney] SSBU_TOURNEY_SERVER=1: this game serves the room's Tourney; implied: %s\n", said[0] ? said : "nothing (all set already)");
