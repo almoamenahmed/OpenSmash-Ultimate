@@ -191,7 +191,7 @@ void net_rb_send(u32 dst_ip, const void *data, u32 len);   /* dst 0: every playe
  * player and the players of its Local Wireless room in the lobby. 0 until joined. */
 int net_room_members(u32 *out, int max);
 
-/* ---- the game server through a plain relay (SSBU_NEX_SERVE=1 as a relay client, SSBU_NEX_VIA=room; hle_online.c) --
+/* ---- the game server through a plain relay (SSBU_NEX_SERVE=1 as a relay client; the others find it; hle_online.c) --
  * A room member's in-game NEX server reaches the others' games through a tunnel in DATA between the virtual port
  * NET_NEX_PORT of two members (a relay that is not this game carries nothing to 10.13.0.1). As NET_RB_PORT: with a
  * sink set, those datagrams go to it (the client's thread), never to the game's sockets; with none, as before.
@@ -199,6 +199,10 @@ int net_room_members(u32 *out, int max);
 #define NET_NEX_PORT 7703
 typedef void (*NetNexSink)(u32 src_ip, const void *data, u32 len);
 void net_nex_sink(NetNexSink sink, void (*on_start)(void));
+/* (hle_online.c) 1 while a Tourney server is there: this game serves its private room (SSBU_NEX_SERVE), or a member of
+ * its private room announced one (once is enough; never on a room's host that does not serve). Cheap: asked on each of
+ * the menu scripts' calls. */
+int online_tourney_reachable(void);
 /* The players this game's sockets sent datagrams to lately (hle_net.c notes each one; the lobby's
  * own addresses left out): in the game's Online mode, the players of its match (Pia talks to them
  * straight). Most recent first, those of the last `within_ms` only. */

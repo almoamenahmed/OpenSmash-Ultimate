@@ -25,6 +25,12 @@
 #include "host.h"
 #include "frame_hooks.h"
 
+int online_tourney_reachable(void);   /* (net.h: hle_online.c) */
+int net_hosting(void);                /* (net.h: net_relay.c; settings only, never starts the network) */
+int net_relay_client(void);
+const char *net_relay_address(void);
+int net_means_official_lobby(const char *host);
+
 static int elite_game(void) {
     static int game = -1;
     if (game < 0) {
@@ -161,6 +167,9 @@ static void msg_has(Cpu *c) { msg_lookup(c, 0); }
  * and its first result: the first call of each, and every call of a name holding SSBU_LUA_WATCH (comma-separated).
  * SSBU_LUA_FORCE=<name>=<0|1>[,...] replaces a yes/no answer of the function of that name (its whole name, or the part
  * after the last . or :), to see what the menu does next; its first 20 forced calls are logged.
+ * Neither set (the default, 13.0.5 set to play in a private room): is_invalid_online_sequence=0 while a Tourney server is there
+ * (online_tourney_reachable: this game serves its private room, or a member announced one), so Online > Tourney opens
+ * there; otherwise every call goes straight to the game's own (lua_precall_auto), and nothing is logged.
  * Lua 5.3, 64-bit (as SSBU Arena's competitive.c reads it): lua_State top +0x10, ci +0x20, stack +0x38; CallInfo func
  * +0, savedpc +0x28; TValue 16 bytes, tag at +8 (1 bool, 3 float, 0x13 integer, 0x44/0x54 string, 0x16 light C
  * function, 0x66 C closure (f at +0x18), 0x46 Lua closure (Proto at +0x18; Proto k +0x30); TString text at +0x18. */
@@ -168,6 +177,7 @@ static void msg_has(Cpu *c) { msg_lookup(c, 0); }
 static u64 lua_precall_original;
 static char lua_watch[256], lua_force[256];
 static volatile long lua_logged;
+static int lua_auto;   /* (no SSBU_LUA_PROBE / SSBU_LUA_FORCE) the Tourney's force only, nothing else logged */
 static int lua_ok(u64 a, u64 n) { u64 v; return a && kernel_read64(a & ~7ull, &v) && kernel_read64((a + n - 1) & ~7ull, &v); }
 static const char *lua_str(u64 tv, char *out, size_t n) {   /* a string TValue's text, or NULL */
     int tag = *P(int, tv + 8);
@@ -350,16 +360,51 @@ static void lua_precall(Cpu *c) {
         AcquireSRWLockExclusive(&lua_lock);
         for (int i = 0; i < 64; i++) { u64 sl = ((key * 0x9e3779b97f4a7c15ull) >> 52) + i & 4095; if (lua_seen[sl].key == key) { logs = lua_seen[sl].forced_logs++; break; } }
         ReleaseSRWLockExclusive(&lua_lock);
-        if (logs >= 20) return;
-        fprintf(stderr, "[lua] %s(%s) -> %s, FORCED to %s (SSBU_LUA_FORCE)%s\n", e.name, args, was ? "true" : "false", force == 2 ? "true" : "false",
-                logs == 19 ? "; its later calls are forced without a line" : "");
-    } else if ((fresh && lua_logged++ < 4000) || watched) {
+        if (logs >= (lua_auto ? 3u : 20u)) return;
+        fprintf(stderr, "[lua] %s(%s) -> %s, FORCED to %s (%s)%s\n", e.name, args, was ? "true" : "false", force == 2 ? "true" : "false",
+                lua_auto ? "a Tourney server is there" : "SSBU_LUA_FORCE", logs == (lua_auto ? 2u : 19u) ? "; its later calls are forced without a line" : "");
+    } else if ((fresh && !lua_auto && lua_logged++ < 4000) || watched) {
         fprintf(stderr, "[lua] %s(%s) -> %s   [%s%s]\n", e.name, args, r, rt_describe(fn, where, sizeof where), tag == 0x66 ? ", a closure" : "");
     } else return;
     fflush(stderr);
 }
+/* (the default) Each Lua call of a C function: the game's own at once - one test - unless a Tourney server is there.
+ * The answer is asked on each call (the hook is installed at the start, before any room is joined). */
+static GuestFn *volatile lua_precall_fn;
+static void lua_precall_auto(Cpu *c) {
+    static volatile long was = -1;
+    long on = online_tourney_reachable();
+    if (on != was) {
+        if (was >= 0 || on) fprintf(stderr, on ? "[lua] auto: a Tourney server is there: Online > Tourney opens (is_invalid_online_sequence answered false)\n"
+                                               : "[lua] auto: no Tourney server any more: the menus' own answers\n");
+        was = on;
+    }
+    if (!on) {
+        GuestFn *fn = lua_precall_fn;
+        if (!fn) lua_precall_fn = fn = rt_lookup(lua_precall_original);
+        fn(c);
+        return;
+    }
+    lua_precall(c);
+}
+static int is_1305(void) { return rt_module_main.build_id && !strcmp(rt_module_main.build_id, "21450C647B8C5940ED5B68218EA128FD3C5D597D"); }
+/* (the defaults' hooks) A game set to play in a private room - hosting one, or a relay that is not the official lobby -
+ * the only place a Tourney server can be; offline and the official lobby get none (a room changed in the settings
+ * restarts the game). */
+static int tourney_room_set(void) {
+    return is_1305() && (net_hosting() || (net_relay_client() && !net_means_official_lobby(net_relay_address())));
+}
 static void lua_probe_install(void) {
     const char *on = getenv("SSBU_LUA_PROBE"), *w = getenv("SSBU_LUA_WATCH"), *f = getenv("SSBU_LUA_FORCE");
+    if (!(on && !strcmp(on, "1")) && !f) {   /* (SSBU_LUA_FORCE set, even empty: as it says) */
+        if (!tourney_room_set()) return;
+        lua_auto = 1;
+        snprintf(lua_force, sizeof lua_force, "is_invalid_online_sequence=0");
+        lua_precall_original = rt_hook_function(LUA_PRECALL, rt_native(lua_precall_auto, "Lua: a C function's call (Tourney)"));
+        fprintf(stderr, "[lua] auto: %s\n", lua_precall_original ? "Online > Tourney opens while a Tourney server is there (SSBU_LUA_FORCE: as it says)"
+                                                                  : "main+0x38fb8d0 could not be hooked: Online > Tourney stays closed");
+        return;
+    }
     if (!(on && !strcmp(on, "1")) && !(f && *f)) return;
     if (w) snprintf(lua_watch, sizeof lua_watch, "%s", w);
     if (f) snprintf(lua_force, sizeof lua_force, "%s", f);
@@ -847,24 +892,32 @@ static int ts_tree(u64 ST, char *line, size_t cap) {
  * manager to fetch the status - its idle state (main+0x16c3c00) polls only with its pending byte M+0x188 set, which the
  * battle states set (two-window run with 0040, 2026-12-15: R went 2, 3, D stayed 1, the bracket stood at round 1). So
  * with a newer round pushed than the status's (D < R) and the manager idle, the pending byte is set: the idle state
- * then pushes its poll (state 6) as after a battle. Once per round. SSBU_TOURNEY_WATCH_KICK=0: off. */
+ * then pushes its poll (state 6) as after a battle. Once per round. SSBU_TOURNEY_WATCH_KICK=0: off. On by default (13.0.5, a
+ * private room's settings):
+ * without the probe, only what it needs - T caught at slots 5 and 12, and this at each frame's end (ts_kick_frame);
+ * outside the Tourney sequence it returns at its first test. */
 static void ts_watch_kick(void) {
     static int off = -1, kicked = -1;
+    static u64 kicked_T;
     if (off < 0) { const char *e = getenv("SSBU_TOURNEY_WATCH_KICK"); off = e && !strcmp(e, "0"); }
     u64 base = rt_module_main.base, T = ts_T;
     if (off || !T || tw_rd(T, 8) != base + 0x50b94b8) return;
+    if (T != kicked_T) { kicked_T = T; kicked = -1; }   /* (another Tourney's sequence: its rounds count afresh) */
     u64 ST = tw_rd(T + 0xe8, 8);
     if (!ST || (int)tw_rd(ST + 0x218, 4) != 21) return;
     u64 om = tw_rd(tw_rd(base + 0x52c4c58, 8) + 8, 8), M = om ? tw_rd(om + 0x98, 8) : 0;
     if (!M) return;
     int R = ts_R(), D = (int)tw_rd(M + 0x549, 1);
-    if (R < 0 || R == 0xff || D == 0xff || D >= R || R == kicked) return;
+    if (R < 0 || R == 0xff || D == 0xff) return;
+    if (D >= R) { kicked = -1; return; }   /* (the status caught up: a later Tourney's round of the same number is kicked too) */
+    if (R == kicked) return;
     if (tw_rd(M + 0x178, 4) != 0 || tw_rd(M + 0x174, 4) != 0 || tw_rd(M + 0x188, 1)) return;
     st8(M + 0x188, 1);
     kicked = R;
     fprintf(stderr, "[tourney] watching: round %d pushed, the status still at %d: the manager's pending byte set (it polls)\n", R, D);
     fflush(stderr);
 }
+static void ts_kick_frame(Cpu *c, const u64 args[8], void *ctx) { (void)c; (void)args; (void)ctx; ts_watch_kick(); }
 static void ts_poll(Cpu *c, const u64 args[8], void *ctx) {
     (void)c; (void)args; (void)ctx;
     static char last[4096];
@@ -964,10 +1017,20 @@ static void tourney_watch_install(void) {
     CloseHandle(CreateThread(NULL, 0, tw_main, NULL, 0, NULL));
     fprintf(stderr, "[tourney] SSBU_TOURNEY_PROBE=1: the scene sequence and the tourney manager are watched\n");
 }
+/* (the default, no probe) An eliminated player's bracket moves on (ts_watch_kick): its hooks alone, nothing logged. */
+static void tourney_kick_install(void) {
+    const char *k = getenv("SSBU_TOURNEY_WATCH_KICK");
+    if ((k && !strcmp(k, "0")) || !tourney_room_set()) return;
+    ts5_orig = rt_hook_function(rt_module_main.base + 0x22defb0, rt_native(ts5_hook, "sequence slot 5 (Tourney watch)"));
+    ts12_orig = rt_hook_function(rt_module_main.base + 0x2387c70, rt_native(ts12_hook, "tourney sequence slot 12 (Tourney watch)"));
+    int framed = (ts5_orig || ts12_orig) && frame_hook_add(FRAME_HOOK_END, 298, NULL, ts_kick_frame, NULL);
+    fprintf(stderr, "[tourney] watching a bracket after elimination: %s (SSBU_TOURNEY_WATCH_KICK=0: off)\n",
+            framed ? "the status is fetched each round" : "could not be hooked: off");
+}
 static void tourney_probe_install(void) {
     const char *on = getenv("SSBU_TOURNEY_PROBE");
-    if (!on || strcmp(on, "1")) return;
-    if (!rt_module_main.build_id || strcmp(rt_module_main.build_id, "21450C647B8C5940ED5B68218EA128FD3C5D597D")) {
+    if (!on || strcmp(on, "1")) { tourney_kick_install(); return; }
+    if (!is_1305()) {
         fprintf(stderr, "[tourney] SSBU_TOURNEY_PROBE=1: not 13.0.5's main: no probe\n");
         return;
     }

@@ -24,9 +24,11 @@
  * nothing: their games find the server at the room's address. (2026-12-15: a shared server for a real Tourney -
  * one per game never shares a gathering or a bracket.)
  *
- * SSBU_NEX_SERVE=1 on a game that joins a relay (a friend's relay on a server, the lobby) and SSBU_NEX_VIA=room on the
- * others: the same through a relay that carries nothing but DATA between members - a tunnel in that DATA ("the tunnel"
- * below). */
+ * SSBU_NEX_SERVE=1 on a game that joins a relay (a friend's relay on a server, the lobby): the same through a relay that
+ * carries nothing but DATA between members - a tunnel in that DATA ("the tunnel" below). The others set nothing: in a
+ * private room their games take the tunnel once a member announces a server (SSBU_NEX_VIA, below).
+ *
+ * SSBU_TOURNEY_SERVER=1: the Tourney's server member in one switch (tourney_server_defaults). */
 #define _CRT_SECURE_NO_WARNINGS
 #define _CRT_RAND_S
 #ifdef _WIN32
@@ -60,6 +62,30 @@ typedef int SOCKET;
 
 #define DEFAULT_HOST "10.13.0.1"
 #define DEFAULT_PORT 60000
+
+/* SSBU_TOURNEY_SERVER=1: this game serves the room's Tourney - each of these that is not set already is set here, before
+ * any other constructor and main, so every reader (serve_register, net_relay.c's start, the server's per-request reads in
+ * net_nex_core.c) sees it. The other players set nothing. */
+static void env_default(const char *name, const char *value, char *said, size_t n) {
+    if (getenv(name)) return;
+#ifdef _WIN32
+    _putenv_s(name, value);
+    SetEnvironmentVariableA(name, value);   /* (the system's copy too, as hle_select_screen.c) */
+#else
+    setenv(name, value, 0);
+#endif
+    size_t at = strlen(said);
+    snprintf(said + at, n - at, "%s%s=%s", at ? " " : "", name, value);
+}
+__attribute__((constructor(101))) static void tourney_server_defaults(void) {
+    const char *v = getenv("SSBU_TOURNEY_SERVER");
+    if (!v || !*v || !strcmp(v, "0")) return;
+    static const char *const vars[][2] = {{"SSBU_NEX_SERVE", "1"}, {"SSBU_T201", "bracket"}, {"SSBU_TOURNEY_EVENTS", "3"},
+                                          {"SSBU_TOURNEY_RULES", "1"}, {"SSBU_T201_SEED", "together"}, {"SSBU_TOURNEY_DATES", "near"}};
+    char said[256] = "";
+    for (size_t i = 0; i < sizeof vars / sizeof *vars; i++) env_default(vars[i][0], vars[i][1], said, sizeof said);
+    fprintf(stderr, "[tourney] SSBU_TOURNEY_SERVER=1: this game serves the room's Tourney; implied: %s\n", said[0] ? said : "nothing (all set already)");
+}
 
 /* (the tunnel) This game joined a private room's relay, not a lobby: settled at its first join, 0 before. A lobby
  * carries DATA within a Local Wireless room only and net_room_members is that room (Online play forms none): the
@@ -681,8 +707,9 @@ typedef struct Stream {
     u64 taken, sent, resend;   /* (resend < sent after a load: the game sends again what it had sent; left out while it matches) */
     u8 *hist, *shist;
     int local;               /* to the game server in the game (nex_local) */
-    int tunnel;              /* through the tunnel (SSBU_NEX_VIA=room): its stream there is tcid's */
+    int tunnel;              /* through the tunnel: its stream there is tcid's */
     u32 tcid;
+    int await;               /* (auto) its thread waits for a server's announcement first (via_stream 2) */
 } Stream;
 #define STREAMS 16
 static Stream streams[STREAMS];
@@ -1246,9 +1273,8 @@ static void tunnel_start(void);
 __attribute__((constructor)) static void serve_register(void) {
     static const NetServeHooks hooks = {online_serve_start, serve_datagram, online_serve_drop};
     net_relay_serve(&hooks);
-    /* (the tunnel: only with one of its variables; its thread works out whether it applies, and lets go if not) */
-    const char *serve = getenv("SSBU_NEX_SERVE"), *via = getenv("SSBU_NEX_VIA");
-    if ((serve && *serve && atoi(serve) != 0) || (via && !strcmp(via, "room"))) net_nex_sink(tunnel_sink, tunnel_start);
+    /* (the tunnel, always: its thread works out whether it applies - a private room's relay - and lets go if not) */
+    net_nex_sink(tunnel_sink, tunnel_start);
 }
 
 /* ---- the tunnel: serving through a plain relay, and reaching such a server -------------------------------------------
@@ -1258,9 +1284,14 @@ __attribute__((constructor)) static void serve_register(void) {
  * nex_stream_bytes, their datagrams to the server's addresses into nex_datagram, and sends back the server's output
  * (nex_stream_out) and datagrams (nex_datagram_out, DGRAM_BACK). A member that leaves the room (net_room_members, once
  * a second) has its streams closed in the server: there is no idle timeout (nex_enter), a ghost login otherwise.
- * SSBU_NEX_VIA=room on the others (an opt-in: unset, their games go to the relay's address as before): their streams to
- * the server's address go through the tunnel to the lowest member announcing one, their datagrams to it (and to
- * x.x.255.254) as DGRAM. Neither set, or SSBU_NEX_SERVE while hosting: nothing here runs.
+ * The others, in a private room's relay (not a lobby), listen for those announcements (sending nothing): a stream to the
+ * server's address goes through the tunnel to the lowest member announcing one, once one is heard (a stream asked for
+ * within TUN_AWAIT_MS of joining waits that long for one); none heard, to the relay's address as before. Their
+ * datagrams to the server (and to x.x.255.254) go as DGRAM once a stream went through the tunnel. Each stream is
+ * decided when it opens (an announcement heard later counts for the next); once one was heard, every later stream goes
+ * through the tunnel for the rest of the game, waiting TUN_FIND_MS for a server gone quiet. SSBU_NEX_VIA=room: always the tunnel (a
+ * stream waits TUN_FIND_MS for a server), SSBU_NEX_VIA=off (or 0): never. A lobby, or SSBU_NEX_SERVE while hosting:
+ * nothing here runs.
  * One thread does it all (tunnel_thread): the netplay client's thread only queues what comes (tunnel_sink). Locks:
  * nex_lock, then tunnel_lock, then tq_lock - never another way; the thread, serving, takes nex_lock first for each
  * round. stream_lock is never held with tunnel_lock (one is let go before the other is taken). */
@@ -1282,14 +1313,44 @@ static long long tq_dropped;
 static SRWLOCK tq_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE tq_wake = CONDITION_VARIABLE_INIT;
 
-/* SSBU_NEX_VIA=room: this game's streams to the server go through the tunnel (never with the server in the game). */
-static int via_room(void) {
-    static int asked = -1;
+/* SSBU_NEX_VIA: unset (or anything else), auto; "room", the tunnel always; "off" or "0", never. */
+enum { VIA_AUTO, VIA_ROOM, VIA_OFF };
+static int via_setting(void) {
+    static volatile LONG asked = -1;
     if (asked < 0) {
         const char *v = getenv("SSBU_NEX_VIA");
-        asked = v && !strcmp(v, "room");
+        InterlockedExchange(&asked, !v || !*v ? VIA_AUTO : !strcmp(v, "room") ? VIA_ROOM : !strcmp(v, "off") || !strcmp(v, "0") ? VIA_OFF : VIA_AUTO);
     }
-    return asked && private_room() && !nex_local();
+    return (int)asked;
+}
+/* This game's streams to the server may go through the tunnel: a private room's relay, not SSBU_NEX_VIA=off (never with
+ * the server in the game). */
+static int via_room(void) { return via_setting() != VIA_OFF && private_room() && !nex_local(); }
+#define TUN_AWAIT_MS 3000   /* (auto) a stream asked for this soon after the tunnel began to listen waits for a server */
+static volatile u64 tunnel_listen_at;   /* (client) when its thread began to listen; 0 not yet */
+static volatile LONG tunnel_used;       /* (client) a stream went through the tunnel: datagrams to the server go too */
+static volatile LONG tunnel_heard;      /* (client) a member announced a server once: for the rest of the game, its room has
+                                           a Tourney (an announcing gap - a hitch, lost packets - closes nothing) */
+static volatile LONG tunnel_told;       /* (auto) "no room member announced" said once; later ones with SSBU_NET_LOG */
+/* (online_stream_connect) This stream: 0 to the relay's address (as before), 1 through the tunnel, 2 (auto) through the
+ * tunnel if a server announces within TUN_AWAIT_MS of listening (stream_thread waits for it). */
+static int via_stream(void) {
+    if (!via_room()) return 0;
+    if (via_setting() == VIA_ROOM || tunnel_server || tunnel_heard) return 1;   /* (heard once: tun_open waits TUN_FIND_MS for it) */
+    u64 at = tunnel_listen_at;
+    return !at || GetTickCount64() - at < TUN_AWAIT_MS ? 2 : 0;
+}
+/* (net.h; hle_online_elite.c's Lua hook, on each of the menu scripts' calls: cheap) A Tourney server is there: this game
+ * serves its private room (SSBU_NEX_SERVE), or a member of its private room announced one (once is enough: tunnel_heard).
+ * Never on a room's host that does not serve: its streams have no relay address to go to (online_server). */
+int online_tourney_reachable(void) {
+    static volatile LONG serve = -1;
+    if (serve < 0) {
+        const char *v = getenv("SSBU_NEX_SERVE");
+        InterlockedExchange(&serve, v && *v && atoi(v) != 0);
+    }
+    if (tunnel_heard) return !net_hosting();
+    return serve && (net_hosting() || (net_relay_client() && private_room()));   /* (nex_serve_wanted, its variable read once) */
 }
 /* SSBU_NEX_SERVE=1 on a relay client: serving through the relay (hosting, the TCP listener serves instead). */
 static int room_serving(void) { return nex_serve_wanted() && !net_hosting(); }
@@ -1349,6 +1410,7 @@ static void tunnel_dgram_back(u32 ip, u16 port, u32 src_ip, u16 sport, const u8 
 static int tunnel_dgram(u32 src_ip, u16 sport, u32 dst, u16 dport, const void *data, u32 len) {
     u32 server = tunnel_server;
     if (tunnel_mode != TUN_MODE_CLIENT || !server || len + 10 > 65000) return 0;
+    if (!tunnel_used && via_setting() != VIA_ROOM) return 0;   /* (auto: Online went to the relay's address, its datagrams too) */
     u8 stack[1600], *b = len + 10 <= sizeof stack ? stack : malloc(len + 10);
     if (!b) return 0;
     b[0] = 'T'; b[1] = TT_DGRAM;
@@ -1532,9 +1594,12 @@ static DWORD WINAPI tunnel_thread(LPVOID arg) {
      * a lobby or a private room's relay, private_room) */
     while (!net_local_ip()) Sleep(100);
     int mode = room_serving() ? TUN_MODE_SERVER : via_room() ? TUN_MODE_CLIENT : TUN_MODE_NONE;
-    if (mode == TUN_MODE_NONE) {   /* (SSBU_NEX_SERVE while hosting, or a lobby: port NET_NEX_PORT as before) */
-        if (!net_hosting() && !private_room())   /* (what a player who set one of them needs to know) */
+    if (mode == TUN_MODE_NONE) {   /* (SSBU_NEX_SERVE while hosting, a lobby, or SSBU_NEX_VIA=off: port NET_NEX_PORT as before) */
+        const char *serve = getenv("SSBU_NEX_SERVE");
+        int asked = (serve && *serve && atoi(serve) != 0) || via_setting() == VIA_ROOM;
+        if (asked && !net_hosting() && !private_room())   /* (what a player who set one of them needs to know) */
             fprintf(stderr, "[nex-tunnel] off: the relay is a lobby, not a private room's relay (SSBU_NEX_SERVE / SSBU_NEX_VIA work in private rooms only)\n");
+        else if (via_setting() == VIA_OFF && private_room() && !nex_local()) fprintf(stderr, "[nex-tunnel] off: SSBU_NEX_VIA=off\n");
         net_nex_sink(NULL, NULL);
         return 0;
     }
@@ -1542,16 +1607,19 @@ static DWORD WINAPI tunnel_thread(LPVOID arg) {
     tun.server = mode == TUN_MODE_SERVER;
     ReleaseSRWLockExclusive(&tunnel_lock);
     InterlockedExchange(&tunnel_mode, mode);
+    if (mode == TUN_MODE_CLIENT) tunnel_listen_at = GetTickCount64();
     fprintf(stderr, mode == TUN_MODE_SERVER ? "[nex-tunnel] SSBU_NEX_SERVE: serving the game server to the room through its relay (virtual port %u)\n"
-                                            : "[nex-tunnel] SSBU_NEX_VIA=room: the game server is the room member that announces one (virtual port %u)\n",
+                    : via_setting() == VIA_ROOM ? "[nex-tunnel] SSBU_NEX_VIA=room: the game server is the room member that announces one (virtual port %u)\n"
+                    : "[nex-tunnel] auto: a private room: listening for a member that serves the game server (virtual port %u); none, Online as before\n",
             NET_NEX_PORT);
     static TunPacket batch[TQ_N];
     u64 each_second = 0;
     long long dropped_told = 0;
     u32 server_was = 0;
+    int idle = 1;
     for (;;) {
-        AcquireSRWLockExclusive(&tq_lock);
-        if (tq_head == tq_tail && !tq_poke) SleepConditionVariableSRW(&tq_wake, &tq_lock, 20, 0);
+        AcquireSRWLockExclusive(&tq_lock);   /* (a client with no stream: once a second, to forget a server gone quiet) */
+        if (tq_head == tq_tail && !tq_poke) SleepConditionVariableSRW(&tq_wake, &tq_lock, mode == TUN_MODE_CLIENT && idle ? 1000 : 20, 0);
         int n = 0;
         while (tq_head != tq_tail) batch[n++] = tq[tq_head++ % TQ_N];
         tq_poke = 0;
@@ -1565,6 +1633,8 @@ static DWORD WINAPI tunnel_thread(LPVOID arg) {
         AcquireSRWLockExclusive(&tunnel_lock);
         tun_tick(&tun, now);
         u32 server = tun.peer;
+        idle = 1;
+        for (int k = 0; k < TUN_CONNS && idle; k++) idle = tun.c[k].state == TC_FREE;
         ReleaseSRWLockExclusive(&tunnel_lock);
         tunnel_events(ns, mode);
         if (mode == TUN_MODE_SERVER) nex_leave();
@@ -1573,10 +1643,12 @@ static DWORD WINAPI tunnel_thread(LPVOID arg) {
             ip_text(a, server);
             ip_text(b, server_was);
             if (!server) fprintf(stderr, "[nex-tunnel] the room's game server at %s announces itself no more\n", b);
-            else if (!server_was) fprintf(stderr, "[nex-tunnel] the room's game server is at %s\n", a);
+            else if (!server_was) fprintf(stderr, via_setting() == VIA_ROOM ? "[nex-tunnel] the room's game server is at %s\n"
+                                                                            : "[nex-tunnel] auto: server announced at %s: Online (Tourney) through the room\n", a);
             else fprintf(stderr, "[nex-tunnel] the room's game server is now at %s (was %s)\n", a, b);
             server_was = server;
             tunnel_server = server;
+            if (server) InterlockedExchange(&tunnel_heard, 1);
         }
         if (dropped != dropped_told && net_log()) {
             fprintf(stderr, "[nex-tunnel] %lld packets dropped: the thread fell behind\n", dropped - dropped_told);
@@ -1652,13 +1724,62 @@ static int connect_within(SOCKET s, const struct sockaddr_in *at) {
 }
 #endif
 
+/* (stream_thread, auto) Waits for a room member's announcement until TUN_AWAIT_MS after the tunnel began to listen: 1 if
+ * one came (the stream is the tunnel's now, or failed) or the stream was closed meanwhile, 0 none: to the relay as before. */
+static int stream_await(Stream *st, i32 fd, u32 gen, u16 vport, u16 dport) {
+    u64 begun = GetTickCount64();
+    for (;;) {
+        u64 now = GetTickCount64(), at = tunnel_listen_at;
+        if (tunnel_server || (at && now - at >= TUN_AWAIT_MS) || now - begun >= 2 * TUN_AWAIT_MS) break;
+        Sleep(20);
+        AcquireSRWLockShared(&stream_lock);
+        int gone = st->fd != fd || st->gen != gen;
+        ReleaseSRWLockShared(&stream_lock);
+        if (gone) return 1;
+    }
+    char who[16];
+    u32 server = tunnel_server;
+    ip_text(who, server);
+    if (!server) {
+        if (!InterlockedExchange(&tunnel_told, 1) || net_log())
+            fprintf(stderr, "[nex-tunnel] auto: no room member announced a game server: stream %d to port %u to the relay's address, as before\n", fd, dport);
+        return 0;
+    }
+    fprintf(stderr, "[nex-tunnel] auto: server announced at %s: stream %d to port %u through the room\n", who, fd, dport);
+    u32 cid = tunnel_cid();
+    AcquireSRWLockExclusive(&stream_lock);
+    int live = st->fd == fd && st->gen == gen;
+    if (live) { st->tunnel = 1; st->tcid = cid; }   /* (before its tunnel stream: the thread's events find it) */
+    ReleaseSRWLockExclusive(&stream_lock);
+    if (!live) return 1;
+    InterlockedExchange(&tunnel_used, 1);
+    AcquireSRWLockExclusive(&tunnel_lock);
+    int k = tun_open(&tun, vport, dport, cid, GetTickCount64());
+    ReleaseSRWLockExclusive(&tunnel_lock);
+    AcquireSRWLockExclusive(&stream_lock);
+    live = st->fd == fd && st->gen == gen;
+    if (live && k < 0) { st->state = S_FAILED; st->err = E_CONNREFUSED_; }
+    ReleaseSRWLockExclusive(&stream_lock);
+    if (k < 0) { fprintf(stderr, "[nex-tunnel] stream %d to port %u: too many streams\n", fd, dport); changed(); return 1; }
+    if (!live) {   /* (closed between the two: online_stream_close found no tunnel stream yet) */
+        AcquireSRWLockExclusive(&tunnel_lock);
+        if ((k = tun_lookup(&tun, 0, vport, dport, cid)) >= 0) tun_drop(&tun, k, 0);
+        ReleaseSRWLockExclusive(&tunnel_lock);
+        return 1;
+    }
+    tunnel_poke();
+    return 1;
+}
+
 static DWORD WINAPI stream_thread(void *arg) {
     Stream *st = arg;
     AcquireSRWLockExclusive(&stream_lock);
     i32 fd = st->fd;
     u32 gen = st->gen, vip = st->vip;
     u16 vport = st->vport, dport = st->dport;
+    int await = st->await;
     ReleaseSRWLockExclusive(&stream_lock);
+    if (await && stream_await(st, fd, gen, vport, dport)) return 0;
     struct sockaddr_in at;
     SOCKET s = INVALID_SOCKET;
     int ok = lobby_address(&at);
@@ -1717,7 +1838,7 @@ int online_stream_connect(i32 fd, u32 ip, u16 port, u32 my_ip, u16 my_port, int 
     u32 server = online_ip();
     if (!server || ip != server) return E_CONNREFUSED_;   /* (no other stream reaches anything) */
     if (net_unreachable() || !my_ip) return E_CONNREFUSED_;   /* (the lobby is gone: Online is too) */
-    int local = nex_local(), via = !local && via_room();
+    int local = nex_local(), via = local ? 0 : via_stream();
     NexServer *ns = local ? nex_enter() : NULL;   /* (before stream_lock: the lock order) */
     if (local && !ns) { nex_leave(); return E_CONNREFUSED_; }
     AcquireSRWLockExclusive(&stream_lock);
@@ -1757,13 +1878,21 @@ int online_stream_connect(i32 fd, u32 ip, u16 port, u32 my_ip, u16 my_port, int 
         changed();
         return nonblock ? E_INPROGRESS_ : 0;
     }
-    if (via) {   /* (SSBU_NEX_VIA=room: the tunnel's thread opens it with the server member; OPENED or not, it says) */
+    if (via == 1) {   /* (the tunnel's thread opens it with the server member; OPENED or not, it says) */
         u32 cid = tunnel_cid();
         st->tunnel = 1;
         st->tcid = cid;
         ReleaseSRWLockExclusive(&stream_lock);
         tunnel_start();   /* (started with the network already; this is in case) */
         if (!tunnel_started) { online_stream_close(fd); return E_CONNREFUSED_; }   /* (no thread: nothing would answer) */
+        InterlockedExchange(&tunnel_used, 1);
+        if (via_setting() == VIA_AUTO) {
+            char who[16];
+            u32 server = tunnel_server;
+            ip_text(who, server);
+            if (server) fprintf(stderr, "[nex-tunnel] auto: server announced at %s: stream %d to port %u through the room\n", who, fd, port);
+            else fprintf(stderr, "[nex-tunnel] auto: the room's server announced itself before, not lately: stream %d to port %u through the room (it waits for it)\n", fd, port);
+        }
         AcquireSRWLockExclusive(&tunnel_lock);
         int k = tun_open(&tun, my_port, port, cid, GetTickCount64());
         ReleaseSRWLockExclusive(&tunnel_lock);
@@ -1771,7 +1900,11 @@ int online_stream_connect(i32 fd, u32 ip, u16 port, u32 my_ip, u16 my_port, int 
         tunnel_poke();
         if (net_log()) fprintf(stderr, "[online] stream %d to port %u: through the tunnel\n", fd, port);
     } else {
+        st->await = via == 2;
         ReleaseSRWLockExclusive(&stream_lock);
+        if (via == 2) tunnel_start();   /* (the listener: started with the network already; this is in case) */
+        if (!via && via_room() && via_setting() == VIA_AUTO && (!InterlockedExchange(&tunnel_told, 1) || net_log()))
+            fprintf(stderr, "[nex-tunnel] auto: no room member announced a game server: stream %d to port %u to the relay's address, as before\n", fd, port);
         HANDLE t = CreateThread(NULL, 0, stream_thread, st, 0, NULL);
         if (!t) { online_stream_close(fd); return E_CONNREFUSED_; }
         CloseHandle(t);

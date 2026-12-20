@@ -287,8 +287,10 @@ static const char *no_ticket_hint(void) {
 
 /* online_name.txt (one is picked and kept there when it is missing), where SSBU_NET_NAME does not say a name. */
 static void name_from_file(void) {
+    static int done;
     char line[256];
-    if (getenv("SSBU_NET_NAME")) return;
+    if (getenv("SSBU_NET_NAME") || done) return;
+    done = 1;
     if (!settings_line_read(config_path(CONFIG_ONLINE_NAME), line, sizeof line) || !line[0]) {
         snprintf(line, sizeof line, "Player%04u", 1000 + (unsigned)(GetTickCount64() * 2654435761u >> 7) % 9000);
         settings_line_write(config_path(CONFIG_ONLINE_NAME), line);
@@ -436,8 +438,9 @@ static BOOL CALLBACK configure_once(PINIT_ONCE once, void *param, void **ctx) {
         else if (_stricmp(r, "off")) snprintf(relay_text, sizeof relay_text, "%s", r);
     }
     else if (settings_online()) configure_from_files();
-    if (net_private_play()) name_from_file();
-    else if (!hosting && relay_text[0] && _stricmp(relay_text, "lan")) discord_join_at_start();
+    /* (every way into a private room: its Tourney bracket shows the name; the official lobby's is the account's) */
+    if (hosting || net_private_play() || (relay_text[0] && !means_public_lobby(relay_text))) name_from_file();
+    if (!net_private_play() && !hosting && relay_text[0] && _stricmp(relay_text, "lan")) discord_join_at_start();
     lan_mode = !hosting && !_stricmp(relay_text, "lan");
     /* (a private room: the host's own game is the relay, on the players' own network or at an address the host gave out
      * by hand, and This network (LAN) finds it by the host's beacons, which are only sent with direct connections on.
@@ -1024,8 +1027,7 @@ static void write_joiner_file(void) {
     char block[2048];
     snprintf(block, sizeof block,
              "Tourney joiners: in PowerShell, in your OpenSmash folder, paste these two lines:\n\n"
-             "$env:SSBU_NET_NAME=$env:USERNAME; $env:SSBU_NET_RELAY=\"%s\"; $env:SSBU_NET_ROOM='%s'; $env:SSBU_NET_LOG=\"2\"; $env:SSBU_RESULTS_LOBBY=\"off\"; "
-             "$env:SSBU_LUA_FORCE=\"is_invalid_online_sequence=0\"; $env:SSBU_TOURNEY_PROBE=\"1\"; $env:SSBU_TIME_LOG=\"1\"\n"
+             "$env:SSBU_NET_RELAY=\"%s\"; $env:SSBU_NET_ROOM='%s'; $env:SSBU_NET_LOG=\"2\"\n"
              "cmd /c \"build\\ssbu.exe dump\\modules > build\\play_join.log 2>&1\"\n\n"
              "For the host: %s%s",
              addr, quoted, note, same);
