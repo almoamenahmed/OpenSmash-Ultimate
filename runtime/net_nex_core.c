@@ -1785,7 +1785,13 @@ static void t201_close_round(NexServer *s, T201Tourney *t, int r) {
             p->mine >>= 1; p->D = r + 1; p->view = r + 1; p->post_polled = 0;
             if (pushfirst) { p->lag = 0; t201_push_at(p, r + 1, s->now + 2, 1); }
             else if (polled) { p->lag = 0; t201_push_at(p, r + 1, s->now + 1.5, 1); }
-            else { p->lag = 1; p->lag_view = r; p->lag_D = r; t201_push_at(p, r + 1, 0, 0); }
+            else {
+                /* (a safety net: no status in SSBU_T201_LAG_PUSH s - its post-battle poll came before the server knew
+                 * the battle was over, so it polls no more - the push anyway, else its opponent waits alone and gets
+                 * a CPU in its place: the 7-player run, 2026-12-24, a winner its opponent's report only decided) */
+                p->lag = 1; p->lag_view = r; p->lag_D = r;
+                t201_push_at(p, r + 1, s->now + (double)t201_env("SSBU_T201_LAG_PUSH", 15), 0);
+            }
             nex_log(s, 1, "201 tourney %u: round %d won by pid %u (match %d): round %d, match %d %u v %u; %s", t->tid, r, p->pid, was, r + 1,
                     p->mine, t->live.list[p->mine][0], t->live.list[p->mine][1],
                     pushfirst ? "the push first (SSBU_T201_PUSHFIRST=1)"
@@ -2100,6 +2106,10 @@ void nex_t201_tick(NexServer *s) {
             T201Player *p = &t->p[i];
             if (p->push_at > 0 && s->now >= p->push_at) {
                 p->push_at = 0;
+                if (p->lag) {
+                    p->lag = 0;
+                    nex_log(s, 1, "201 tourney %u: pid %u: no status since its round closed: pushed anyway (SSBU_T201_LAG_PUSH)", t->tid, p->pid);
+                }
                 if (!p->left && !p->detached) {
                     uint64_t pid = p->pid;
                     nex_notify(s, &pid, 1, 201000, pid, t->tid, (uint64_t)p->push_state, "", 0);
@@ -2249,7 +2259,7 @@ static uint32_t t201_answer(NexServer *s, NexConn *c, NexIn *in, NexOut *out, un
                 const T201Match *m = p->mine ? &t->m[p->mine] : NULL;
                 int reported = 0;
                 for (int i = 0; m && i < m->nrep; i++) if (m->rep[i].pid == p->pid) reported = 1;
-                if (!p->out && !p->left && !p->detached && m && (m->decided || reported)) p->post_polled = 1;
+                if (!p->out && !p->left && !p->detached && m && (m->decided || reported || m->nrep)) p->post_polled = 1;
             }
             if (p && t->phase != T201_FILLING && p->repush && p->push_at <= 0 && !p->left) {
                 /* (after a result: the round's push again, 1.5 s after the status that follows it - if the game took
