@@ -1416,6 +1416,7 @@ typedef struct T201Player {
     int lag, lag_view, lag_D;            /* (its next status the bracket as it stood: see t201_close_round) */
     int post_polled;                     /* (its post-result status already had, its round still open: see t201_close_round) */
     int push_state, repush; double push_at;
+    uint32_t held_for;                   /* (its round's push held until this lag winner's: see t201_hold_opponents) */
     double gone_at;                      /* (its secure connection closed: forfeits GRACE s later unless it is back) */
 } T201Player;
 typedef struct T201Tourney {
@@ -1759,6 +1760,38 @@ static int t201_forfeits_due(const T201Tourney *t) {
  *   (ii) lost, or the final (won or lost) (60cbec7a; b46baac4's final): C 3 and D r+1 at once, the push (tid, r+1)
  *       2 s later, and once more 1.5 s after the status that follows it. */
 static void t201_check_round(NexServer *s, T201Tourney *t);
+/* (7-player runs, 2026-12-26) A lag winner (no post-battle status before its round closed) is pushed only 1.5 s after
+ * its next status, some 12 s after the close; its new opponent, pushed at the close, opened their match's gathering
+ * and waited, and twice the late winner's join then never meshed: it joined again, its own station wait ran out, it
+ * sent 201/11 - a forfeit for the round's winner. In every match that played, both were pushed together. So the
+ * opponent's push waits for the lag winner's (or its 15 s safety net; at once if the lag winner leaves).
+ * SSBU_T201_HOLD=0: as before. */
+static void t201_release_held(NexServer *s, T201Tourney *t, uint32_t pid, double at) {
+    if (!pid) return;   /* (0: not held) */
+    for (int i = 0; i < t->np; i++) {
+        T201Player *q = &t->p[i];
+        if (q->held_for != pid) continue;
+        q->held_for = 0;
+        if (q->push_at > 0) q->push_at = at;
+        nex_log(s, 1, "201 tourney %u: pid %u: its push no longer held for pid %u", t->tid, q->pid, pid);
+    }
+}
+static void t201_hold_opponents(NexServer *s, T201Tourney *t) {
+    const char *e = getenv("SSBU_T201_HOLD");
+    if (e && !strcmp(e, "0")) return;
+    for (int i = 0; i < t->np; i++) {
+        T201Player *p = &t->p[i];
+        if (!p->lag || p->out || p->left || p->detached || !p->mine) continue;
+        for (int j = 0; j < t->np; j++) {
+            T201Player *q = &t->p[j];
+            if (q == p || q->out || q->left || q->detached || q->lag || q->mine != p->mine || q->push_at <= 0) continue;
+            q->held_for = p->pid;
+            q->push_at = p->push_at;
+            nex_log(s, 1, "201 tourney %u: pid %u: its push held until pid %u's (both into match %d together; SSBU_T201_HOLD=0: not held)",
+                    t->tid, q->pid, p->pid, q->mine);
+        }
+    }
+}
 static void t201_close_round(NexServer *s, T201Tourney *t, int r) {
     int pushfirst = getenv("SSBU_T201_PUSHFIRST") && !strcmp(getenv("SSBU_T201_PUSHFIRST"), "1");
     unsigned long end_after = t->is_auto ? t201_env("SSBU_T201_END_AFTER", 0) : 0;   /* (a test: over after this many rounds played) */
@@ -1799,6 +1832,7 @@ static void t201_close_round(NexServer *s, T201Tourney *t, int r) {
                     : "its next status gives the bracket as it stood, the push 1.5 s after it");
         }
     }
+    if (!pushfirst) t201_hold_opponents(s, t);
     /* Players out in an earlier round who stay to watch: the bracket as it is now, and the push that has their game ask
      * for it. Without it their bracket stayed at the round they lost (two-window run, 2026-12-15: the joiner, out in
      * round 0, saw nothing past round 1). SSBU_T201_WATCH=0: as before. */
@@ -1833,7 +1867,7 @@ static void t201_start(NexServer *s, T201Tourney *t) {
     double wait = t->is_auto ? (double)t201_env("SSBU_T201_START_SECONDS", 3) : 1;   /* (auto: the waiting room's time before the bracket: was 5) */
     for (int i = 0; i < t->np; i++) {
         T201Player *p = &t->p[i];
-        p->mine = leaf + p->slot / 2; p->C = 0; p->D = 0; p->view = 0; p->out = 0; p->lag = 0; p->post_polled = 0;
+        p->mine = leaf + p->slot / 2; p->C = 0; p->D = 0; p->view = 0; p->out = 0; p->lag = 0; p->post_polled = 0; p->held_for = 0;
         t201_push_at(p, 0, s->now + wait, 0);
     }
     t201_settle(s, t, 0);
@@ -1872,6 +1906,7 @@ static void t201_forfeit(NexServer *s, T201Tourney *t, T201Player *p, const char
     if (p->left) return;
     p->left = 1;
     p->push_at = 0; p->repush = 0;
+    t201_release_held(s, t, p->pid, s->now);
     if (t->phase != T201_RUNNING || p->out) { nex_log(s, 1, "201 tourney %u: pid %u left (%s)", t->tid, p->pid, why); return; }
     nex_log(s, 1, "201 tourney %u: pid %u left (%s) while in match %d: a forfeit%s", t->tid, p->pid, why, p->mine,
             t201_forfeits_due(t) ? "" : " once the round's survivors have had their push");
@@ -2105,7 +2140,7 @@ void nex_t201_tick(NexServer *s) {
         for (int i = 0; i < t->np; i++) {
             T201Player *p = &t->p[i];
             if (p->push_at > 0 && s->now >= p->push_at) {
-                p->push_at = 0;
+                p->push_at = 0; p->held_for = 0;
                 if (p->lag) {
                     p->lag = 0;
                     nex_log(s, 1, "201 tourney %u: pid %u: no status since its round closed: pushed anyway (SSBU_T201_LAG_PUSH)", t->tid, p->pid);
@@ -2251,9 +2286,11 @@ static uint32_t t201_answer(NexServer *s, NexConn *c, NexIn *in, NexOut *out, un
                 how = t201_bracket_status(s, t, p, &t->snap[p->lag_view], p->C, p->lag_D, out, howbuf, sizeof howbuf);
                 p->lag = 0;
                 t201_push_at(p, p->D, s->now + 1.5, 0);
+                t201_release_held(s, t, p->pid, s->now + 1.5);
                 strncat(howbuf, " (as it stood: the push follows in 1.5 s)", sizeof howbuf - strlen(howbuf) - 1);
             } else {
                 how = t201_bracket_status(s, t, p, &t->snap[p->view], p->C, p->D, out, howbuf, sizeof howbuf);
+                if (p->held_for) strncat(howbuf, " (WHILE ITS PUSH IS HELD: a poll the game was not expected to make)", sizeof howbuf - strlen(howbuf) - 1);
                 /* (its match decided, or its own report in, and the round still open: this was its post-battle poll,
                  * the stale D r view of (i); the game won't poll again, so the close pushes at once) */
                 const T201Match *m = p->mine ? &t->m[p->mine] : NULL;

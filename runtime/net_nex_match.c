@@ -402,7 +402,8 @@ static uint32_t mm_auto(NexServer *s, NexConn *c, NexIn *in, NexOut *out) {
         if (found_gid) found = get(s, found_gid);
         if (found) {
             nex_session_free(source);
-            nex_log(s, 1, "tourney match: pid %llu joined gathering %u (tid %u, match %u)", (unsigned long long)c->pid, found->gid, tid, key);
+            nex_log(s, 1, "tourney match: pid %llu joined gathering %u (tid %u, match %u)%s", (unsigned long long)c->pid, found->gid, tid, key,
+                    has_pid(found, c->pid) ? ": AGAIN - it was in it already (its first join did not mesh?)" : "");
         } else {
             source->t201_tag = tag;
             found = new_session(s, c, source);
