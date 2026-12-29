@@ -48,7 +48,8 @@
  * destination (the room's broadcast address: every other member), checking the source; a
  * lobby gives every player an address of its own and carries a Local Wireless network's
  * traffic between that network's players only. A member that is silent for 10 s is gone; a
- * JOIN with its nonce from a new place takes it back. Up to 8 members a relay's room.
+ * JOIN with its nonce from a new place takes it back. Up to ROOM_MEMBERS (24) members a relay's room;
+ * an older game in a bigger room keeps the first 8 of its MEMBERS list (read_members) and still plays.
  *
  * Direct connections: the lobby introduces the players of a room to each other, and their games
  * then send the room's traffic straight to each other where their routers let them (UDP hole
@@ -124,7 +125,8 @@ enum { W_LOBBY = 1, W_INTRODUCES = 2, W_ROOMS = 4, W_MATCH = 8, W_RB = 16 };   /
 #define MOD_SET_MAX (1 + MODS_MAX * (5 + MOD_NAME))
 #define REJECT_SIZE (4 + 8 + 1 + 64)
 #define R_OTHER 6     /* REJECT's reason: another OpenSmash (simulation version) or other mods */
-#define ROOM_MEMBERS 8
+#define ROOM_MEMBERS_TEXT "24"
+#define ROOM_MEMBERS 24   /* (was 8: a 16-player tourney plus the host's own game, 2026-12-29; the count is a u8 on the wire) */
 #define TIMEOUT_MS 10000
 #define UNREACHABLE_MS 5000   /* unanswered this long: the game plays offline (and keeps asking) */
 #define NETWORK_INFO 0x480
@@ -638,7 +640,7 @@ static void relay_packet(const u8 *p, int n, const struct sockaddr_in *from) {
             int jlen = join_tail(p, n, &jsim, &jmods), other_build = r && r->count && memcmp(r->build, build, BUILD_LEN);
             int other_sim = r && r->count && r->tail && jlen && jsim != r->sim;
             int other_mods = r && r->count && r->tail && jlen && !other_sim && !mod_sets_same(r->mods, jmods);
-            const char *why = !r ? "the relay is full" : r->count == ROOM_MEMBERS ? "the room is full (8 players)"
+            const char *why = !r ? "the relay is full" : r->count == ROOM_MEMBERS ? "the room is full (" ROOM_MEMBERS_TEXT " players)"
                             : other_build ? "the host has another game version" : other_sim ? "the host has another OpenSmash version"
                             : other_mods ? "the host runs other mods" : NULL;
             if (why) {
@@ -1150,7 +1152,7 @@ void net_rb_counts(NetRbCounts *out) {
  * A path that still does not open goes through the lobby, and the log says why: which router changes
  * ports, and what turns it on (UPnP / NAT-PMP in the router). The lobby's relay then carries it: the
  * delay is this player -> the lobby -> the other, both legs. */
-#define PEERS_MAX (ROOM_MEMBERS - 1)
+#define PEERS_MAX 7   /* (the lobby's direct connections: a Local Wireless network's others, as before ROOM_MEMBERS grew) */
 #define PEER_SIZE (4 + NAME_LEN + 1 + 4 + 2 + 4 + 2 + 8)
 #define PUNCH_SIZE (4 + 8 + 4 + 4 + 1 + 8)
 #define DIRECT_HEAD (4 + 8)

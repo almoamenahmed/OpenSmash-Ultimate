@@ -1425,6 +1425,7 @@ typedef struct T201Tourney {
     uint32_t serial;                     /* (unique: auto tourneys all have tid 1; the gathering tag's high half) */
     uint64_t event; char *part;          /* (who joins it: the same event and lobby part, as mm_auto's same_part) */
     int is_auto, phase, size, rounds, round;
+    int size_fixed;                      /* (its size told to a game already: t201_fit leaves it) */
     double fill_at, over_at;
     T201Player p[T201_MAX]; int np;      /* (the real players, in join order) */
     uint32_t slot[T201_MAX];             /* (the seeded bracket's pids by slot) */
@@ -1621,7 +1622,8 @@ static void t201_seed(const T201Tourney *t, uint32_t *slot) {
     }
     for (int i = 0; i < n; i++) {
         int at = i;
-        if (apart) {   /* (bit-reversed: 0, 4, 2, 6, 1, ... of 8 - the first two meet in the final, four in the semis) */
+        if (apart || shuffle) {   /* (shuffle too, 2026-12-29: so with fewer players than slots the made-up ones are spread one a
+                                   * match - every made-up player a bye for one real player - not paired with each other) */   /* (bit-reversed: 0, 4, 2, 6, 1, ... of 8 - the first two meet in the final, four in the semis) */
             at = 0;
             for (int b = 0; b < bits; b++) if (i >> b & 1) at |= 1 << (bits - 1 - b);
         }
@@ -1857,7 +1859,24 @@ static void t201_check_round(NexServer *s, T201Tourney *t) {
     t201_close_round(s, t, t->round);
 }
 
+/* The bracket's size: SSBU_T201_PLAYERS is the most that can join; at the start (or a status asked while filling) the
+ * smallest of 8, 16, 32 that holds the players who joined, so 8 or fewer play the usual 8-slot bracket in a room
+ * set up for 16 (2026-12-29). SSBU_T201_FIT=0: always SSBU_T201_PLAYERS. */
+static void t201_fit(NexServer *s, T201Tourney *t) {
+    const char *e = getenv("SSBU_T201_FIT");
+    if (t->is_auto || t->size_fixed || (e && !strcmp(e, "0"))) return;
+    int sz = 8;
+    while (sz < t->np && sz < t->size) sz *= 2;
+    if (sz < t->size) {
+        nex_log(s, 1, "201 tourney %u: %d players: a %d-slot bracket (of %d; SSBU_T201_FIT=0: all)", t->tid, t->np, sz, t->size);
+        t->size = sz;
+        t->rounds = 0;
+        while ((1 << t->rounds) < t->size) t->rounds++;
+    }
+    t->size_fixed = 1;
+}
 static void t201_start(NexServer *s, T201Tourney *t) {
+    t201_fit(s, t);
     t201_seed(t, t->slot);
     for (int i = 0; i < t->size; i++) { T201Player *p = t201_player(t, t->slot[i]); if (p) p->slot = i; }
     t201_round0(t, &t->live, t->slot);
@@ -2275,6 +2294,7 @@ static uint32_t t201_answer(NexServer *s, NexConn *c, NexIn *in, NexOut *out, un
                 T201View v;
                 uint32_t keep[T201_MAX];
                 memcpy(keep, t->slot, sizeof keep);
+                t201_fit(s, t);   /* (the game sizes its bracket from this status: the size stays from here) */
                 t201_seed(t, t->slot);
                 t201_round0(t, &v, t->slot);
                 t->snap[0] = v;

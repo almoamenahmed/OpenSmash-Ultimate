@@ -110,7 +110,7 @@ jobs:
           echo "TOURNEY_TAG=$version" >> "$GITHUB_ENV"
           pkg="$RUNNER_TEMP/pkg"
           mkdir -p "$pkg/tourney"
-          for f in "Install Tourney.bat" "Uninstall Tourney.bat" "Tourney Server.bat"; do
+          for f in "Install Tourney.bat" "Uninstall Tourney.bat" "Tourney Server.bat" "Update Tourney.bat"; do
             sed 's/\r*$/\r/' "launchers/$f" > "$pkg/$f"
           done
           sed 's/\r*$/\r/' tools/tourney_install.ps1 > "$pkg/tourney/install.ps1"
@@ -140,7 +140,10 @@ jobs:
           Uninstall
             Double-click "Uninstall Tourney.bat": your original files come back.
 
-          After an OpenSmash update, run "Install Tourney.bat" again. If it says the tourney build
+          Updates: double-click "Update Tourney.bat" in your OpenSmash folder (Install puts it there):
+            it downloads the latest tourney zip and installs it.
+
+          After an OpenSmash update, run "Update Tourney.bat" again. If it says the tourney build
           does not fit your version, nothing changed: wait for a new tourney zip.
           EOF
           cd "$pkg"

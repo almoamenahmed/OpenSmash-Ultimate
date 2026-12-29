@@ -5434,8 +5434,8 @@ int net_room_members(u32 *out, int max);
 /* (a match of another melee mode) the other players of this game's Local Wireless room: the room's members (the lobby's
  * room, or a private room's) that are nodes of the game's local wireless network now; 0 outside a room */
 static int lw_room_others(u32 *out, int max) {
-    u32 m[16], me = net_local_ip();
-    int n = net_room_members(m, 16), k = 0;
+    u32 m[32], me = net_local_ip();   /* (a relay room has up to 24 members) */
+    int n = net_room_members(m, 32), k = 0;
     if (!me) return 0;
     for (int i = 0; i < n && k < max; i++)
         if (m[i] != me && ldn_in_network(m[i])) out[k++] = m[i];

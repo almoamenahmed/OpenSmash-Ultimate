@@ -16,6 +16,12 @@ launcher (`build\ssbu_game.dll` there): no rebuild, no settings to type. Newest:
   like everyone; a game that Hosts the room itself (launcher Host) is not found by the others' Online > Tourney.
   While the organizer's game is in the room, every member's Online menus go to its game server, so keep it there for
   tourney nights only, or use a room of its own for them.
+- **Update:** double-click `Update Tourney.bat` in the OpenSmash folder (Install puts it there): it downloads the
+  newest zip, installs it if it differs from the exe in place (or the launcher put its own back, e.g. after rebuilding
+  HDR's plugins), and keeps the unzipped files in `<OpenSmash>\Tourney` (`Tourney Server.bat` for the organizer).
+- **Players:** a relay room holds 24 (the host's game is one). The organizer's server takes up to 16 in one bracket
+  (`SSBU_T201_PLAYERS=16`) and starts the smallest bracket of 8, 16 that holds who joined (`SSBU_T201_FIT=0`: always
+  16); the made-up players are byes, one a match. The friend's relay needs v10 too for more than 8 in the room.
 - **Uninstall:** `Uninstall Tourney.bat` puts `build\pre-tourney` back and removes `build\tourney.txt`.
 - **After an OpenSmash update** (which puts its own runtime back): run `Install Tourney.bat` again. It refuses if the
   new version does not match - nothing changes then; wait for a new tourney zip.

@@ -217,17 +217,61 @@ function Remove-Backup([string]$build) {
 
 # The newest file of runtime\ and tools\ (tools/skyline.py game_link_reason / needs_build compare the exe's date with
 # them); $null with none
+# The files tools/skyline.py game_link_reason does not count (its NOT_BUILT and NOT_BUILT_UPDATE lists, read from it):
+# counted here, they moved the exe's date for nothing, and that alone made the launcher rebuild HDR's plugins
+# (hdr.py _left_after_build goes by the exe's exact date) - which also put the official exe back (2026-12-29).
+function Not-Built([string]$root) {
+    $out = New-Object System.Collections.Generic.List[string]
+    try {
+        $py = [IO.File]::ReadAllText((Join-Path $root 'tools\skyline.py'))
+        foreach ($m in [regex]::Matches($py, '(?ms)^\s*NOT_BUILT(?:_UPDATE)?\s*\+?=\s*\((.*?)\)')) {
+            foreach ($q in [regex]::Matches($m.Groups[1].Value, '"([^"]+)"')) { $out.Add($q.Groups[1].Value) }
+        }
+    } catch { }
+    return $out
+}
+
 function Newest-Source([string]$root) {
     $newest = $null
+    $skip = Not-Built $root
+    $rootLen = ([IO.Path]::GetFullPath($root)).TrimEnd('\').Length + 1
     foreach ($top in @('runtime', 'tools')) {
         $d = Join-Path $root $top
         if (-not (Test-Path -LiteralPath $d)) { continue }
         foreach ($f in @(Get-ChildItem -LiteralPath $d -File -Recurse -Force -ErrorAction SilentlyContinue)) {
             if ($f.FullName -match '\\(\.|__pycache__)') { continue }
+            $n = $f.Name
+            if ($n.Contains('.before-') -or $n.EndsWith('.orig') -or $n.EndsWith('.pyc')) { continue }
+            $rel = $f.FullName.Substring($rootLen).Replace('\', '/')
+            $out = $false
+            foreach ($p in $skip) { if ($rel.StartsWith($p, [StringComparison]::Ordinal)) { $out = $true; break } }
+            if ($out) { continue }
             if ($null -eq $newest -or $f.LastWriteTime -gt $newest) { $newest = $f.LastWriteTime }
         }
     }
     return $newest
+}
+
+# (Python's os.path.getmtime of a file dated $t, as hdr.py compares it)
+function Py-Mtime([datetime]$t) {
+    $ticks = $t.ToUniversalTime().Ticks - 621355968000000000
+    $sec = [math]::Floor($ticks / 10000000)
+    return [double]$sec + [double](($ticks - $sec * 10000000) * 100) * 1e-9
+}
+
+# HDR's note of the link reason its last plugin build could not clear holds the exe's date: moved with it, or HDR's
+# next start rebuilds its plugins - and that build puts the official exe back over the tourney one.
+function Move-HdrNote([string]$root, [datetime]$old, [datetime]$new) {
+    $f = Join-Path $root 'dump\hdr\plugins_left.json'
+    if (-not (Test-Path -LiteralPath $f)) { return }
+    try {
+        $j = [IO.File]::ReadAllText($f) | ConvertFrom-Json
+        if ([math]::Abs([double]$j.program - (Py-Mtime $old)) -gt 0.000002) { return }
+        $j.program = Py-Mtime $new
+        $reason = ($j.reason | ConvertTo-Json -Compress)
+        $text = '{"reason": ' + $reason + ', "program": ' + ([double]$j.program).ToString('R', [Globalization.CultureInfo]::InvariantCulture) + '}'
+        [IO.File]::WriteAllText($f, $text, (New-Object System.Text.UTF8Encoding($false)))
+    } catch { }
 }
 
 function Install([string]$root) {
@@ -264,7 +308,8 @@ function Install([string]$root) {
     $patches = Join-Path $root 'dump\skyline\patches.txt'
     if ((Test-Path -LiteralPath $patches) -and (Get-Item -LiteralPath $patches).LastWriteTime -gt $before) {
         throw ("Your mods changed since the game was last built (dump\skyline\patches.txt is newer): press Play in the " +
-               "OpenSmash launcher once and let it rebuild, close the game, then run this again. Nothing changed.")
+               "OpenSmash launcher once and let it rebuild (UPDATE PLUGINS / HDR's plugins), close the game, then run this " +
+               "(or Update Tourney.bat) again. Nothing changed.")
     }
 
     # the official runtime kept, unless what is there is already ours (a second run, or a newer tourney zip) or a
@@ -304,6 +349,7 @@ function Install([string]$root) {
     $src_ = Newest-Source $root
     if ($null -ne $src_) { $date = $src_.AddSeconds(2) }
     if ($before -gt $date) { $date = $before }
+    else { $date = $date.AddTicks(-($date.Ticks % 10000000)).AddSeconds(1) }   # (whole seconds: Move-HdrNote's float exact)
 
     $undo = {
         if ($wasOurs) {
@@ -330,6 +376,7 @@ function Install([string]$root) {
                    "version $version", "commit $commit", "isa $isa", "sha256 $(Sha $exe)", "installed $((Get-Date).ToString('yyyy-MM-dd HH:mm'))")
         Set-Content -LiteralPath $mark -Value $lines -Encoding ASCII
         $said = Check-Library $exe
+        if ($said[0] -eq 0 -and $date -ne $before) { Move-HdrNote $root $before $date }
     } catch {
         $why = $_.Exception.Message
         try { & $undo } catch { throw "The tourney files could not be put in place ($why), and putting yours back failed too ($($_.Exception.Message)). Close the game and any antivirus scan, then run Uninstall Tourney.bat." }
@@ -344,8 +391,18 @@ function Install([string]$root) {
                "Wait for a tourney zip made for your OpenSmash version, or ask the organizer.")
     }
     if (Test-Path -LiteralPath $last) { Remove-Item -LiteralPath $last -Recurse -Force }
+    # (Update Tourney.bat in the OpenSmash folder: later updates are one double-click)
+    $upd = Join-Path (Split-Path -Parent $PSScriptRoot) 'Update Tourney.bat'
+    if (Test-Path -LiteralPath $upd) {
+        try {
+            $dst = Join-Path $root 'Update Tourney.bat'
+            if ($upd -ne $dst) { Copy-Item -LiteralPath $upd -Destination $dst -Force }
+            try { Unblock-File -LiteralPath $dst } catch { }
+        } catch { Say "(Update Tourney.bat could not be put in ${root}: $($_.Exception.Message))" }
+    }
     Say ''
     Say "Tourney mode installed ($version, $isa). Start OpenSmash as usual, join the room, then Online > Tourney."
+    Say "Next update: double-click ""Update Tourney.bat"" in $root."
 }
 
 function Uninstall-Tourney([string]$root) {

@@ -46,7 +46,7 @@ Whichever way you choose:
 
 A wider picture shape (`display.ini`'s `aspect`, [Playing](PLAYING.md)) goes back to 16:9 for each online match and returns after it: a wider picture is not yet proven safe online ([why](adr/0002-online-held-at-16-9.md)).
 
-Each OpenSmash window is one player. A private room holds up to eight members, and the game's own room rules decide how many can play a match.
+Each OpenSmash window is one player. A private room holds up to 24 members (eight before the tourney branch's v10; an older relay still stops at eight), and the game's own room rules decide how many can play a match.
 
 ## Online lobby
 

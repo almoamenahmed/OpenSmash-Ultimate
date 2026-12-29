@@ -82,7 +82,7 @@ __attribute__((constructor(101))) static void tourney_server_defaults(void) {
     if (!v || !*v || !strcmp(v, "0")) return;
     static const char *const vars[][2] = {{"SSBU_NEX_SERVE", "1"}, {"SSBU_T201", "bracket"}, {"SSBU_TOURNEY_EVENTS", "3"},
                                           {"SSBU_TOURNEY_RULES", "1"}, {"SSBU_T201_SEED", "shuffle"}, {"SSBU_TOURNEY_DATES", "near"},
-                                          {"SSBU_T201_FILL_SECONDS", "60"}};
+                                          {"SSBU_T201_FILL_SECONDS", "60"}, {"SSBU_T201_PLAYERS", "16"}};
     char said[512] = "";
     for (size_t i = 0; i < sizeof vars / sizeof *vars; i++) env_default(vars[i][0], vars[i][1], said, sizeof said);
     /* (no stage list: the game did not follow one - Green Greens came off a list without it, 2026-12-20; each game
@@ -308,7 +308,7 @@ HLE(_ZN2nn6crypto16GenerateSha1HashEPvmPKvm) {   /* (void *hash, u64 hash size, 
 #define TUN_HEARD_MS 5000        /* a server not announced for this long is gone */
 #define TUN_ALIVE_MS 5000        /* an open stream's keep-alive (an ACK) at least this often */
 #define TUN_SILENT_MS 60000      /* an open stream that heard nothing of its peer for this long is over */
-#define TUN_CONNS 32             /* streams at once (two a game: 60000 and 60001) */
+#define TUN_CONNS 64             /* streams at once (two a game: 60000 and 60001; 64 for a 16-player room, 2026-12-29) */
 #define TUN_SERVERS 8
 #define TUN_RESETS_PER_S 20      /* RESETs to strangers' packets (a peer that lost its stream keeps sending) */
 enum { TT_ANNOUNCE = 1, TT_OPEN, TT_OPENED, TT_SEG, TT_ACK, TT_FIN, TT_RESET, TT_DGRAM, TT_DGRAM_BACK };
@@ -903,8 +903,8 @@ int online_nex_datagram(u32 src_ip, u16 sport, u32 dst, u16 dport, const void *d
  * game from its place) has its streams closed (online_serve_drop): the server's own leave then runs, as when a game
  * closes them - there is no idle timeout (nex_enter). Locks: nex_lock, then remote_lock (never the other way, never with
  * stream_lock); net_relay.c's relay_rooms_lock comes after nex_lock and is never held while it calls here. */
-#define REMOTES 32                  /* streams at once (two a game: 60000 and 60001) */
-#define SERVE_CONNS 48              /* connections being read at once, before and after their header */
+#define REMOTES 64                  /* streams at once (two a game: 60000 and 60001; was 32, a 24-member room 2026-12-29) */
+#define SERVE_CONNS 72              /* connections being read at once, before and after their header */
 #define SERVE_HEAD_MS 10000         /* (a connection that says nothing holds no thread for long) */
 #define SERVE_QUEUE_MAX (16u << 20) /* (a game that does not read: its stream ends, as nex_stream_out's local one) */
 #define SERVE_SEND_MS 30000         /* a send that moves nothing for this long: the game does not read (its stream ends) */

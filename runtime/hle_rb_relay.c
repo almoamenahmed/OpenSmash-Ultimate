@@ -125,8 +125,8 @@ static void rbr_close(void) {
 static int rbr_number(void) {
     if (numbered) return local;
     if (online) return -1;   /* (rbl_relay_online numbers it) */
-    u32 m[16], me = net_local_ip();
-    int n = net_room_members(m, 16);
+    u32 m[32], me = net_local_ip();
+    int n = net_room_members(m, 32);
     if (!me || n < want_players) return -1;
     int rank = -1;
     for (int i = 0; i < n; i++) if (m[i] == me) rank = i;
