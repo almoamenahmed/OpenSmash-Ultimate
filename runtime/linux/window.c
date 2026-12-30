@@ -110,6 +110,17 @@ static SDL_Scancode scancode_of(int vk) {
     case VK_SHIFT: return SDL_SCANCODE_LSHIFT;
     case VK_CONTROL: return SDL_SCANCODE_LCTRL;
     case VK_MENU: return SDL_SCANCODE_LALT;
+    case 0xBA: return SDL_SCANCODE_SEMICOLON;   /* (VK_OEM_*: controllers.ini's Semicolon, Equals, Comma ...) */
+    case 0xBB: return SDL_SCANCODE_EQUALS;
+    case 0xBC: return SDL_SCANCODE_COMMA;
+    case 0xBD: return SDL_SCANCODE_MINUS;
+    case 0xBE: return SDL_SCANCODE_PERIOD;
+    case 0xBF: return SDL_SCANCODE_SLASH;
+    case 0xC0: return SDL_SCANCODE_GRAVE;
+    case 0xDB: return SDL_SCANCODE_LEFTBRACKET;
+    case 0xDC: return SDL_SCANCODE_BACKSLASH;
+    case 0xDD: return SDL_SCANCODE_RIGHTBRACKET;
+    case 0xDE: return SDL_SCANCODE_APOSTROPHE;
     }
     return SDL_SCANCODE_UNKNOWN;
 }
@@ -147,6 +158,17 @@ static void menu_key_of(const SDL_KeyboardEvent *k) {
     if (key && (key == MENU_KEY_ESC || menu_is_open())) menu_key(key);
 }
 
+/* The desktop's text input (on Wayland: an input method, such as KDE's plasma-keyboard) only while the menu takes typed
+ * characters. SDL has it on from its start, and with it on plasma-keyboard keeps the keys whose letters have accents (A, C, I,
+ * K, L, S, X, Z) for its choice of accents when held: they came as text alone, never as keys, so the keyboard's A, B, X, L and R
+ * did nothing in the game. */
+static void text_input(int on) {
+    static int now = -1;
+    if (on == now) return;
+    now = on;
+    if (on) SDL_StartTextInput(); else SDL_StopTextInput();
+}
+
 /* ---- start-up and the event loop ---------------------------------------------------- */
 static void video_hints(void) {
     setenv("DXVK_WSI_DRIVER", "SDL2", 0);   /* (DXVK's native build asks which window system) */
@@ -166,11 +188,15 @@ int rt_video_init(void) {
     return 1;
 }
 
+/* (tools/shader_aot.py's start that only makes the graphics driver's pipelines: its window is never shown) */
+static int warm_only(void) { const char *v = getenv("SSBU_VK_WARM_ONLY"); return v && *v == '1'; }
+
 int rt_window_init(void) {
     video_hints();
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");   /* positional, as hle_pad.c expects */
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");   /* (controllers.ini's background = ... decides) */
     SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");              /* hle_pad.c's input thread updates the pads */
+    SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");   /* (Steam Deck: SDL_StartTextInput would open Steam's keyboard with the menu; Steam + X opens it) */
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS)) {
         fprintf(stderr, "[gfx] SDL could not start the video system: %s\n", SDL_GetError());
         return 0;
@@ -182,9 +208,9 @@ int rt_window_init(void) {
     display_window_size(&width, &height);
     width = (int)((float)height * display_aspect() + 0.5f);   /* (the picture's shape: no bars when windowed) */
     mode = display_window_mode();
-    window = SDL_CreateWindow("Super Smash Bros. Ultimate (native)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, width, height,
+    window = SDL_CreateWindow("Super Smash Bros. Ultimate", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, width, height,
                               SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI |
-                              (mode == DISPLAY_WINDOWED ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP));
+                              (warm_only() || getenv("SSBU_MAKES_SAVE") ? SDL_WINDOW_HIDDEN : mode == DISPLAY_WINDOWED ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP));
     if (!window) {
         fprintf(stderr, "[gfx] cannot create the window: %s\n", SDL_GetError());
         return 0;
@@ -196,11 +222,18 @@ int rt_window_init(void) {
     note_refresh();
     keys = SDL_GetKeyboardState(&nkeys);
     focused = 1;
+    text_input(0);
     fprintf(stderr, "[gfx] window ready (SDL %s video driver)\n", SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?");
+#ifdef __linux__
+    {   void rt_power_profile_hold(void); rt_power_profile_hold(); }   /* (power_profile.c: the performance profile while the game is open) */
+#endif
     return 1;
 }
 
 /* Runs on the main thread for good. `status` is called every `every` seconds (0: never). */
+#if defined(__linux__) && defined(SSBU_HAVE_VULKAN)
+void vk_window_closed(void);   /* gpu_vk.c */
+#endif
 void rt_window_loop(int every, void (*status)(void)) {
     Uint64 last = SDL_GetTicks64();
     for (;;) {
@@ -210,6 +243,10 @@ void rt_window_loop(int every, void (*status)(void)) {
             switch (e.type) {
             case SDL_QUIT:
                 fprintf(stderr, "[gfx] window closed\n");
+                { void perf_session_clean_exit(void); perf_session_clean_exit(); }   /* (as gpu_menu.c's Quit: a clean end; vk_window_closed calls gfx_closing) */
+#if defined(__linux__) && defined(SSBU_HAVE_VULKAN)
+                vk_window_closed();
+#endif
                 ExitProcess(0);
             case SDL_WINDOWEVENT:
                 if (e.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) focused = 1;
@@ -264,6 +301,7 @@ void rt_window_loop(int every, void (*status)(void)) {
         int ww, wh;
         if (window && display_take_window_size(&ww, &wh) && mode == DISPLAY_WINDOWED) follow_shape(ww, wh);
         if (window) idle_pointer(now);
+        if (window) text_input(menu_takes_text());
         if (every > 0 && status && now - last >= (Uint64)every * 1000) {
             last = now;
             status();
@@ -274,5 +312,27 @@ void rt_window_loop(int every, void (*status)(void)) {
 /* (gpu_window.h; hle_rb_core.c's net waits) the window title: the wait, or the game's own */
 void gfx_set_status(const char *text) {
     if (!window) return;
-    SDL_SetWindowTitle(window, text && *text ? text : "Super Smash Bros. Ultimate (native)");
+    SDL_SetWindowTitle(window, text && *text ? text : "Super Smash Bros. Ultimate");
 }
+
+#ifdef __linux__
+/* The Vulkan back end's surface on the window (gpu_vk.c): SDL's, for whichever video driver it runs on. The name of
+ * the extension it takes beside VK_KHR_surface, the surface itself, and the window's size in pixels. */
+int rt_vulkan_surface_ext(const char **name) {
+    const char *names[8];
+    unsigned n = 8;
+    if (!window || !SDL_Vulkan_GetInstanceExtensions(window, &n, names)) return 0;
+    for (unsigned i = 0; i < n; i++)
+        if (strcmp(names[i], "VK_KHR_surface")) { *name = names[i]; return 1; }
+    return 0;
+}
+int rt_vulkan_surface(void *instance, void *out) {
+    if (SDL_Vulkan_CreateSurface(window, (VkInstance)instance, (VkSurfaceKHR *)out)) return 1;
+    fprintf(stderr, "[vulkan] no surface: %s\n", SDL_GetError());
+    return 0;
+}
+void rt_window_pixels(int *w, int *h) {
+    *w = *h = 0;
+    if (window) SDL_Vulkan_GetDrawableSize(window, w, h);
+}
+#endif

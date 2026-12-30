@@ -19,6 +19,9 @@ launcher (`build\ssbu_game.dll` there): no rebuild, no settings to type. Newest:
 - **Update:** double-click `Update Tourney.bat` in the OpenSmash folder (Install puts it there): it downloads the
   newest zip, installs it if it differs from the exe in place (or the launcher put its own back, e.g. after rebuilding
   HDR's plugins), and keeps the unzipped files in `<OpenSmash>\Tourney` (`Tourney Server.bat` for the organizer).
+- **OpenSmash version:** tourney v11 and later are built on OpenSmash 0.6.5 (v1-v10 on 0.6.3). Everyone in the room -
+  players, the organizer and the relay host - needs the same OpenSmash version (the room refuses other simulation
+  versions) and the same tourney version: update OpenSmash in its launcher first, then `Update Tourney.bat`.
 - **Players:** a relay room holds 24 (the host's game is one). The organizer's server takes up to 16 in one bracket
   (`SSBU_T201_PLAYERS=16`) and starts the smallest bracket of 8, 16 that holds who joined (`SSBU_T201_FIT=0`: always
   16); the made-up players are byes, one a match. The friend's relay needs v10 too for more than 8 in the room.

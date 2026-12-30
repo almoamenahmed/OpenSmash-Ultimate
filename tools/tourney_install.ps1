@@ -222,10 +222,36 @@ function Remove-Backup([string]$build) {
 # (hdr.py _left_after_build goes by the exe's exact date) - which also put the official exe back (2026-12-29).
 function Not-Built([string]$root) {
     $out = New-Object System.Collections.Generic.List[string]
+    # (0.6.5 builds the lists in code - added tuples, the "windows" ones, SAME_PROGRAM by hash: the install's own Python says)
+    $pys = @((Join-Path $root 'deps\venv\Scripts\python.exe'), (Join-Path $root 'deps\python\python.exe'))
+    foreach ($py in $pys) {
+        if (-not (Test-Path -LiteralPath $py)) { continue }
+        try {
+            $code = 'import sys; sys.path.insert(0, sys.argv[1]); import skyline; print(chr(10).join(skyline.NOT_BUILT))'
+            Push-Location -LiteralPath $root
+            try { $lines = @(& $py -c $code (Join-Path $root 'tools') 2>$null) } finally { Pop-Location }
+            if ($LASTEXITCODE -eq 0 -and $lines.Count -gt 10) {
+                foreach ($l in $lines) { if ($l.Trim()) { $out.Add($l.Trim()) } }
+                return $out
+            }
+        } catch { }
+    }
+    # (else read from the file: every string of the NOT_BUILT, NOT_BUILT_UPDATE and SAME_PROGRAM assignments and the
+    #  "windows" entry of OTHER_SYSTEMS, comments left out - a "(" in one cut 0.6.5's list short)
     try {
-        $py = [IO.File]::ReadAllText((Join-Path $root 'tools\skyline.py'))
-        foreach ($m in [regex]::Matches($py, '(?ms)^\s*NOT_BUILT(?:_UPDATE)?\s*\+?=\s*\((.*?)\)')) {
-            foreach ($q in [regex]::Matches($m.Groups[1].Value, '"([^"]+)"')) { $out.Add($q.Groups[1].Value) }
+        $text = New-Object System.Text.StringBuilder
+        foreach ($line in [IO.File]::ReadAllLines((Join-Path $root 'tools\skyline.py'))) {
+            $q = 0; $cut = $line.Length
+            for ($k = 0; $k -lt $line.Length; $k++) {
+                if ($line[$k] -eq '"') { $q++ } elseif ($line[$k] -eq '#' -and $q % 2 -eq 0) { $cut = $k; break }
+            }
+            [void]$text.AppendLine($line.Substring(0, $cut))
+        }
+        $py = $text.ToString()
+        $pat = '(?ms)^(?:NOT_BUILT(?:_UPDATE)?\s*\+?=\s*\((.*?)\)|SAME_PROGRAM\s*=\s*\{(.*?)\}|OTHER_SYSTEMS\s*=\s*\{\s*"windows"\s*:\s*\((.*?)\))'
+        foreach ($m in [regex]::Matches($py, $pat)) {
+            $body = $m.Groups[1].Value + $m.Groups[2].Value + $m.Groups[3].Value
+            foreach ($q in [regex]::Matches($body, '"((?:tools|runtime)/[^"]+)"')) { $out.Add($q.Groups[1].Value) }
         }
     } catch { }
     return $out
@@ -385,7 +411,7 @@ function Install([string]$root) {
     if ($said[0] -ne 0) {
         try { & $undo } catch { throw "Tourney mode was NOT installed, and putting yours back failed ($($_.Exception.Message)). Run Uninstall Tourney.bat." }
         $why = "the check ended with code $($said[0])"
-        if ($said[0] -eq 4) { $why = 'this tourney build was made for another OpenSmash version (its game library refused it)' }
+        if ($said[0] -eq 4) { $why = ('this tourney build was made for another OpenSmash version (its game library refused it). ' + "Update OpenSmash in its launcher (this tourney needs $(if ($version) { $version } else { 'the newest' }) on the newest OpenSmash), let it finish, close it, then run Update Tourney.bat again") }
         if ($said[0] -eq -1) { $why = $said[1] } elseif ($said[1]) { Say $said[1] }
         throw ("Tourney mode was NOT installed: $why. $backAs " +
                "Wait for a tourney zip made for your OpenSmash version, or ask the organizer.")

@@ -17,7 +17,21 @@
  * Smash never showed - but that rests on each server, the local one (SSBU_NEX_LOCAL) and a player's own included.
  * Here the three answer 0 always, as with the setting off: no badge, no popup, no Elite button, no Elite note on the
  * select screen or the results, no Elite matchmaking - whatever a server sends.
- * SSBU_ELITE_SMASH=game: the game's own checks (tests). */
+ *
+ * With the three saying no, the game itself leaves "Elite Only" out of a Battle Arena's types, making one and looking
+ * for one alike (main+0x1797350 kind 0 picks the list without it; a saved choice of it falls back to the first type).
+ * What else names Elite Smash, off here too - menus only, nothing a fight reads:
+ *   the Records' rows of Elite battles and wins: main+0x2309fc0 (records, row {part, line in it, text number, ...})
+ *                  -> 1: show this row, with its text number and its count written in it. The list's builder asks it
+ *                  row by row (main+0x2309c0c) and leaves out the ones it says no to. Part 5 (online), lines 9 and 10
+ *                  are those two (it writes the text numbers 65 and 66). The count is written as ever: the play
+ *                  report asks for it too, and never looks at the answer;
+ *   the milestone  "the first time in Elite Smash", which only a save brought from a console can hold: taken off the
+ *                  list of all milestones main+0x32793f0 (std::vector<u64> *out) makes for the Milestones page and for
+ *                  the notices of new ones. The save keeps it;
+ *   the replays' name for such a match, as above: its label (elite_names_off) becomes Quickplay's, which is its
+ *                  beginning. Five places of the menus read that one string. Read-only data: no savestate holds it.
+ * SSBU_ELITE_SMASH=game: the game's own checks, rows and names (tests). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -115,7 +129,7 @@ static int msg_label(u64 at, char *out, size_t n) {
     for (; i + 1 < n; i++) {
         u64 a = at + i;
         if ((a & 7) == 0 && !kernel_read64(a, &w)) break;
-        char ch = *P(const char, a);
+        char ch = *P(char, a);
         if (!ch) break;
         out[i] = (ch >= 32 && ch < 127) ? ch : '?';
     }
@@ -186,7 +200,7 @@ static const char *lua_str(u64 tv, char *out, size_t n) {   /* a string TValue's
     if (!lua_ok(ts, 0x18 + 1)) return NULL;
     size_t i = 0;
     for (; i + 1 < n && lua_ok(ts + 0x18 + i, 1); i++) {
-        char ch = *P(const char, ts + 0x18 + i);
+        char ch = *P(char, ts + 0x18 + i);
         if (!ch) break;
         out[i] = (ch >= 32 && ch < 127) ? ch : '?';
     }
@@ -355,7 +369,7 @@ static void lua_precall(Cpu *c) {
     char where[96];
     if (force && nres != 0 && *P(int, res + 8) == 1) {
         int was = *P(int, res) != 0;
-        *P(int, res) = force == 2;
+        *PW(int, res) = force == 2;   /* (PW: 0.6.5's P is read-only, writes go through rt_writing) */
         u32 logs = 0;
         AcquireSRWLockExclusive(&lua_lock);
         for (int i = 0; i < 64; i++) { u64 sl = ((key * 0x9e3779b97f4a7c15ull) >> 52) + i & 4095; if (lua_seen[sl].key == key) { logs = lua_seen[sl].forced_logs++; break; } }
@@ -492,7 +506,11 @@ static void tourney_check(Cpu *c) {
     if (key && key != told && (!acc || !*acc || told)) {
         char kv[64];
         snprintf(kv, sizeof kv, "SSBU_T201_ACCOUNT=%llu", (unsigned long long)key);
+#ifdef _WIN32
         _putenv(kv);
+#else
+        putenv(strdup(kv));   /* (putenv keeps the string: a copy, never freed - once per account key) */
+#endif
         told = key;
         fprintf(stderr, "[tourney] the server's status now names this account key for the player (%s)\n", kv);
     }
@@ -1095,4 +1113,37 @@ void service_probe_install(void) {
     service_open_original = rt_hook_function(SERVICE_OPEN, rt_native(service_open, "online service open (probe)"));
     fprintf(stderr, "[service] SSBU_SERVICE_PROBE=1: %s%s\n", service_open_original ? "every call of main+0x1797350 is logged" :
             "main+0x1797350 is not the start of a function here: no probe", service_force >= 0 && service_open_original ? " (SSBU_SERVICE_FORCE on)" : "");
+}
+
+/* (records, row) -> show this row of the Records */
+/* signature: 16 words, sha256 f5346fbd00dc9edf */
+HLE_WRAP(7102309fc0) {
+    const u32 *row = P(u32, c->x[1]);
+    int elite = row[0] == 5 && (row[1] == 9 || row[1] == 10);
+    f_7102309fc0_orig(c);
+    if (elite && !elite_game()) c->x[0] = 0;
+}
+/* (std::vector<u64> *out): the ids of all milestones, in the page's order */
+#define MILESTONE_ELITE 0xAF00002A4CC5A03Full
+/* signature: 16 words, sha256 f94ade3d00249a65 */
+HLE_WRAP(71032793f0) {
+    u64 out = c->x[0];
+    f_71032793f0_orig(c);
+    if (elite_game()) return;
+    u64 at = P(u64, out)[0], end = P(u64, out)[1], to = at;
+    for (; at < end; at += 8) {
+        u64 id = *P(u64, at);
+        if ((id & 0xFF0000FFFFFFFFFFull) == MILESTONE_ELITE) continue;
+        if (to != at) *PW(u64, to) = id;
+        to += 8;
+    }
+    if (to != end) *PW(u64, out + 8) = to;
+}
+/* The replays' label of an Elite Smash match, cut to Quickplay's (host.c, before the game's threads start) */
+#define REPLAY_ELITE 0x43ad282ull
+void elite_names_off(void) {
+    static const char elite[] = "mnu_replay_detail_anyone_vip";
+    u64 at = rt_module_main.base + REPLAY_ELITE;
+    if (elite_game() || rt_module_main.image_size < REPLAY_ELITE + sizeof elite || memcmp(P(char, at), elite, sizeof elite)) return;
+    *PW(char, at + sizeof elite - 1 - 4) = 0;
 }

@@ -23,7 +23,7 @@ import time
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 NRO_BASE, NRO_LIMIT, SLOT = 0x7200000000, 0x7400000000, 0x1000000
 # the sources whose output is the generated C (a change in any of them generates it again)
-GENERATOR = ("recomp.py", "lift.py", "lift_simd.py", "a64.py", "funcs.py", "eh.py", "nso.py", "regcache.py", "plugin_eh.py")
+GENERATOR = ("recomp.py", "lift.py", "lift_simd.py", "a64.py", "funcs.py", "eh.py", "nso.py", "regcache.py", "vcache.py", "plugin_eh.py")
 
 
 def replace_file(path, text):
@@ -83,7 +83,7 @@ def place(name, size, rows):
 DRIVER_ONLY = {"recomp.py": ("link", "link_compiled", "compile_dir", "compile_dirs", "plan", "stale_files", "game_key",
                              "c_needed", "main_kind_room", "one_queue", "scripts_level", "build_folder", "coverage",
                              "emit", "check", "library_objects", "_library_inputs", "_library_record", "library_stamp",
-                             "library_kept", "library_touch", "compile_and_link", "_without_date")}
+                             "library_kept", "library_touch", "early_shaders", "compile_and_link", "_without_date")}
 
 
 def by_meaning():
@@ -134,14 +134,29 @@ def meaning(name, data):
     return ast.dump(tree, annotate_fields=True, include_attributes=False).encode()
 
 
+# Edits to a generator source that change nothing it wrote before, only what it stopped on: (the text now, the text before), taken for
+# the text before in the fingerprint, so that no player's modules or plugins are written and compiled again for them.
+SAME_C = {"plugin_eh.py": (("    if v < 0:\n        raise ValueError(f\"uleb: {v} is negative\")\n", ""),   # (0.6.5: a negative one never ended)
+                           ("    if delta and cfa >= 0:\n", "    if delta:\n"))}   # (0.6.5: a negative one ended in uleb)
 _MEANINGS = {}
+
+
+def as_before(name, data):
+    """A source with SAME_C's edits undone (each only where it is there once, without the comment on its line)."""
+    text = data.replace(b"\r\n", b"\n")
+    for now, before in SAME_C.get(name, ()):
+        lines = [re.escape(l) + r"(?:   #[^\n]*)?\n" for l in now.splitlines()]
+        found = re.compile("".join(lines).encode()).findall(text)
+        if len(found) == 1:
+            text = text.replace(found[0], before.encode())
+    return text
 
 
 def _meaning_of(name, data):
     """meaning()'s digest, once per source text in a run (module_fingerprint asks again for each module with hooks)."""
     key = (name, hashlib.sha256(data).digest())
     if key not in _MEANINGS:
-        _MEANINGS[key] = hashlib.sha256(meaning(name, data)).digest()
+        _MEANINGS[key] = hashlib.sha256(meaning(name, as_before(name, data))).digest()
     return _MEANINGS[key]
 
 
@@ -188,10 +203,12 @@ def write_stamp(d, build_id, base, name, fp):
 
 
 def clear_stamp(d):
-    try:
-        os.remove(os.path.join(d, "module.txt"))
-    except OSError:
-        pass
+    """The module's C is to be written: what said which build and which recompiler (skyline.py c_stale) made the one there."""
+    for n in ("module.txt", "generator.txt"):
+        try:
+            os.remove(os.path.join(d, n))
+        except OSError:
+            pass
 
 
 # ---- imports ---------------------------------------------------------------------------
