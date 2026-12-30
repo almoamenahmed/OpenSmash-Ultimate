@@ -300,7 +300,7 @@ enum {
     R_LOBBY, R_MATCH_FIND, R_MATCH_CANCEL, R_ROOMS,
     R_UI_LANGUAGE, R_LANGUAGE, R_VOLUME, R_UW_ONLINE, R_OPEN_LOGS, R_RESTART, R_QUIT, R_REMAP_BACK, R_MODS_STATE, R_MOD_CODE, R_MODS_OFF, R_LAN_ROOMS,
     R_KEYS, R_KEYS_BACK, R_KEYS_RESET, R_RENDERER, R_ROOMS_PREV, R_ROOMS_NEXT, R_ROOMS_GAME_PAGE, R_RUNAHEAD, R_NET_ROLLBACK, R_NET_DELAY, R_NET_REGION,
-    R_FRAMERATE, R_MOTION, R_KB_MOVE,
+    R_FRAMERATE, R_MOTION, R_KB_MOVE, R_TOURNEY,
     R_PADSEL_FIRST = 300, /* + the controller's place (PAD_SLOTS at most): opens its settings */
     R_REMAP_FIRST = 100,  /* + console button */
     R_MOD_FIRST = 200,    /* + the mod's place in mods.json (MENU_MODS at most) */
@@ -312,7 +312,7 @@ enum {
     R_ROOM_FIRST = 600,   /* + the room's place on the page of rooms shown (ROOM_PAGE at most); the plain ids before R_REMAP_FIRST (100) stay under it */
     R_PICK_FIRST = 700    /* + the switch's place on menu_picks_run's page (MENU_PICKS at most) */
 };
-_Static_assert(R_KB_MOVE < R_REMAP_FIRST, "the plain row ids must stay under R_REMAP_FIRST");
+_Static_assert(R_TOURNEY < R_REMAP_FIRST, "the plain row ids must stay under R_REMAP_FIRST");
 #define IS_KEY(id) ((id) >= R_KEY_FIRST && (id) < R_KEY_FIRST + PAD_KEYS)
 #define IS_REMAP(id) ((id) >= R_REMAP_FIRST && (id) < R_REMAP_FIRST + 16)
 
@@ -1151,6 +1151,328 @@ static void match_follow(void)
         match_followed = 0;
 }
 
+/* ---- the tourney update (Windows: Game > Tourney update) ------------------------------------------------------- */
+/* Tourney mode comes as a zip (docs/TOURNEY.md) whose installer writes build\tourney.txt ("version tourney-v<n>", ...).
+ * The newest one's tag is looked up once a session on a thread of its own (only when the tourney is installed: then a
+ * newer one is said once, by a message; else when the row is pressed), never on the renderer's. The tag: GitHub's
+ * github.com/<repo>/releases/latest, which redirects to .../releases/tag/<tag>, with redirects off, read from its
+ * Location - the same "latest" as the zip's download link (.../releases/latest/download/OpenSmash-Tourney.zip), with
+ * no JSON to read and not under api.github.com's limit of 60 requests an hour for an address with no sign-in.
+ * Updating: the game cannot replace its own running exe, so it starts the zip's updater (<root>\Tourney\tourney\
+ * update.ps1, copied to %TEMP% first, as it replaces that folder) in a console of its own, which waits for this game
+ * to end, installs the newest tourney and starts the launcher again; then the game quits. SSBU_TOURNEY_UPDATE_CHECK=0:
+ * no look-up at all; SSBU_TOURNEY_UPDATE_REPO=<owner>/<repo>: another repository's releases. */
+#define TOURNEY_UPDATE_REPO "almoamenahmed/OpenSmash-Ultimate"
+#ifdef _WIN32
+#include <winhttp.h>
+#pragma comment(lib, "winhttp.lib")
+
+enum { TU_IDLE, TU_CHECKING, TU_DONE, TU_FAILED };
+static volatile LONG tu_state;   /* TU_ */
+static SRWLOCK tu_lock = SRWLOCK_INIT;
+static char tu_latest[64];       /* the newest tourney's tag (TU_DONE; tu_lock) */
+static char tu_installed[64];    /* build\tourney.txt's version, "" when there is none (read once: tu_lock) */
+static int tu_read;
+
+static int tu_off(void)
+{
+    const char *v = getenv("SSBU_TOURNEY_UPDATE_CHECK");
+    return v && v[0] == '0';
+}
+
+/* The repository whose releases are the tourney's: SSBU_TOURNEY_UPDATE_REPO when it is <owner>/<repo>, else the default. */
+static const char *tu_repo(void)
+{
+    const char *v = getenv("SSBU_TOURNEY_UPDATE_REPO");
+    int slash = 0;
+    if (!v || !*v || strlen(v) > 200)
+        return TOURNEY_UPDATE_REPO;
+    for (const char *c = v; *c; c++)
+        if (*c == '/')
+            slash++;
+        else if (!((*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '_' || *c == '.'))
+            return TOURNEY_UPDATE_REPO;
+    return slash == 1 && v[0] != '/' && v[strlen(v) - 1] != '/' ? v : TOURNEY_UPDATE_REPO;
+}
+
+/* The installed version (build\tourney.txt's "version" line) into out, "" when the file or the line is not there. */
+static void tu_installed_version(char *out, size_t size)
+{
+    AcquireSRWLockExclusive(&tu_lock);
+    if (!tu_read)
+    {
+        tu_read = 1;
+        FILE *f = fopen("build\\tourney.txt", "rb");   /* (the game runs in the OpenSmash folder) */
+        char line[256];
+        while (f && fgets(line, sizeof line, f))
+            if (!strncmp(line, "version", 7) && (line[7] == ' ' || line[7] == '\t'))
+            {
+                char *v = line + 8, *e;
+                while (*v == ' ' || *v == '\t')
+                    v++;
+                for (e = v; *e && *e != ' ' && *e != '\t' && *e != '\r' && *e != '\n'; e++)
+                    ;
+                snprintf(tu_installed, sizeof tu_installed, "%.*s", (int)(e - v), v);
+                break;
+            }
+        if (f)
+            fclose(f);
+    }
+    snprintf(out, size, "%s", tu_installed);
+    ReleaseSRWLockExclusive(&tu_lock);
+}
+
+/* n of "tourney-v<n>", -1 when it is not that */
+static long tu_number(const char *tag)
+{
+    if (_strnicmp(tag, "tourney-v", 9) || tag[9] < '0' || tag[9] > '9')
+        return -1;
+    char *end;
+    long n = strtol(tag + 9, &end, 10);
+    return *end ? -1 : n;
+}
+
+/* The newest release's tag (GitHub's redirect from releases/latest, not followed), 1; 0 when there is no answer. */
+static int tu_fetch(char *tag, size_t size)
+{
+    wchar_t path[256], loc[1024];
+    _snwprintf(path, 255, L"/%hs/releases/latest", tu_repo());
+    path[255] = 0;
+    int ok = 0;
+    HINTERNET s = WinHttpOpen(L"OpenSmash", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0), c = NULL, r = NULL;
+    if (!s)
+        return 0;
+    WinHttpSetTimeouts(s, 5000, 5000, 5000, 10000);
+    DWORD off = WINHTTP_DISABLE_REDIRECTS, status = 0, sl = sizeof status, ll = sizeof loc - sizeof *loc;
+    if ((c = WinHttpConnect(s, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0)) &&
+        (r = WinHttpOpenRequest(c, L"GET", path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)) &&
+        WinHttpSetOption(r, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof off) &&
+        WinHttpSendRequest(r, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(r, NULL) &&
+        WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sl, WINHTTP_NO_HEADER_INDEX) &&
+        status >= 300 && status < 400 &&
+        WinHttpQueryHeaders(r, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, loc, &ll, WINHTTP_NO_HEADER_INDEX))
+    {
+        loc[sizeof loc / sizeof *loc - 1] = 0;
+        const wchar_t *t = wcsstr(loc, L"/releases/tag/");   /* (none: no release yet, GitHub sends its releases page) */
+        size_t n = 0;
+        if (t)
+            for (t += 14; t[n] && n + 1 < size && ((t[n] >= L'A' && t[n] <= L'Z') || (t[n] >= L'a' && t[n] <= L'z') ||
+                                                   (t[n] >= L'0' && t[n] <= L'9') || t[n] == L'-' || t[n] == L'_' || t[n] == L'.'); n++)
+                tag[n] = (char)t[n];
+        tag[n] = 0;
+        ok = n > 0 && (!t[n] || t[n] == L'?' || t[n] == L'#');
+    }
+    if (!ok)
+        fprintf(stderr, "[menu] tourney update: no answer from github.com (status %lu, error %lu)\n", status, GetLastError());
+    if (r)
+        WinHttpCloseHandle(r);
+    if (c)
+        WinHttpCloseHandle(c);
+    WinHttpCloseHandle(s);
+    return ok;
+}
+
+static DWORD WINAPI tu_thread(LPVOID say)
+{
+    char tag[64] = "", have[64];
+    if (say)
+        Sleep(5000);   /* (the start's own work first) */
+    int ok = tu_fetch(tag, sizeof tag);
+    AcquireSRWLockExclusive(&tu_lock);
+    if (ok)
+        snprintf(tu_latest, sizeof tu_latest, "%s", tag);
+    ReleaseSRWLockExclusive(&tu_lock);
+    InterlockedExchange(&tu_state, ok ? TU_DONE : TU_FAILED);
+    tu_installed_version(have, sizeof have);
+    if (ok)
+        fprintf(stderr, "[menu] tourney update: installed %s, latest %s\n", have[0] ? have : "none", tag);
+    long a = tu_number(have), b = tu_number(tag);
+    if (ok && say && a >= 0 && b >= 0 && b > a)
+    {
+        char t[200];
+        snprintf(t, sizeof t, "Tourney update %s available: Esc > Game > Tourney update", tag);   /* (this thread: no ui_text) */
+        menu_toast_for(t, 10000);
+    }
+    return 0;
+}
+
+/* A look-up on a thread of its own, unless one runs; say: the message when a newer one is out (the one at the start). */
+static void tu_check(int say)
+{
+    if (tu_off())
+        return;
+    LONG was = tu_state;
+    if (was == TU_CHECKING || InterlockedCompareExchange(&tu_state, TU_CHECKING, was) != was)
+        return;   /* (one look-up at a time) */
+    HANDLE t = CreateThread(NULL, 0, tu_thread, say ? (LPVOID)1 : NULL, 0, NULL);
+    if (t)
+        CloseHandle(t);
+    else
+        InterlockedExchange(&tu_state, TU_FAILED);
+}
+
+/* (menu_frame, once) the start's look-up, when the tourney is installed */
+static void tu_start(void)
+{
+    char have[64];
+    tu_installed_version(have, sizeof have);
+    if (have[0])
+        tu_check(1);
+}
+
+/* 1 when the newest is known and is newer than the one installed (or none is) */
+static int tu_newer(void)
+{
+    char have[64], latest[64];
+    tu_installed_version(have, sizeof have);
+    if (tu_state != TU_DONE)
+        return 0;
+    AcquireSRWLockExclusive(&tu_lock);
+    snprintf(latest, sizeof latest, "%s", tu_latest);
+    ReleaseSRWLockExclusive(&tu_lock);
+    long a = tu_number(have), b = tu_number(latest);
+    return !have[0] || (a >= 0 && b >= 0 ? b > a : _stricmp(have, latest) != 0);   /* (a higher one here: a test build, not behind) */
+}
+
+static void tourney_row(void)
+{
+    char have[64], latest[64];
+    tu_installed_version(have, sizeof have);
+    AcquireSRWLockExclusive(&tu_lock);
+    snprintf(latest, sizeof latest, "%s", tu_latest);
+    ReleaseSRWLockExclusive(&tu_lock);
+    Row *r = add(R_TOURNEY, K_ACTION, W_NONE, "Tourney update",
+                 "Tourney mode's version in this folder (build\\tourney.txt) and the newest one released. A on a newer one: the game "
+                 "closes, a window downloads and installs it, then the launcher starts again. Otherwise A checks again.");
+    const char *h = have[0] ? have : ui_text("not installed");
+    int st = tu_state;
+    if (tu_off())
+        snprintf(r->value, sizeof r->value, ui_text("%s (A: update)"), h);
+    else if (st == TU_CHECKING)
+        snprintf(r->value, sizeof r->value, ui_text("%s (checking...)"), h);
+    else if (st == TU_FAILED)
+        snprintf(r->value, sizeof r->value, ui_text("%s (no answer: A to check again)"), h);
+    else if (st == TU_IDLE)
+        snprintf(r->value, sizeof r->value, ui_text("%s (A: check for an update)"), h);
+    else if (tu_newer())
+    {
+        snprintf(r->value, sizeof r->value, ui_text("%s, %s is out (A: update)"), h, latest);
+        r->warn = 1;
+    }
+    else
+        snprintf(r->value, sizeof r->value, ui_text("%s, up to date"), h);
+    note_env(r, "SSBU_TOURNEY_UPDATE_CHECK");
+}
+
+/* The row's A: the question when there is something to install (or no look-up), else a look-up. */
+static void tourney_pressed(void)
+{
+    int st = tu_state;
+    if (tu_off() || (st == TU_DONE && tu_newer()))
+        confirm = R_TOURNEY;
+    else if (st == TU_CHECKING)
+        menu_toast("Still checking for a tourney update: a moment");
+    else
+    {
+        tu_check(0);
+        menu_toast("Checking for a tourney update...");
+    }
+}
+
+static int tu_exists(const wchar_t *path) { DWORD a = GetFileAttributesW(path); return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY); }
+
+static int tu_spawn(const wchar_t *cmd)
+{
+    wchar_t line[4 * MAX_PATH + 256];
+    STARTUPINFOW si = {sizeof si};
+    PROCESS_INFORMATION pi;
+    _snwprintf(line, sizeof line / sizeof *line - 1, L"%ls", cmd);   /* (CreateProcessW may write to it) */
+    line[sizeof line / sizeof *line - 1] = 0;
+    if (!CreateProcessW(NULL, line, NULL, NULL, FALSE, CREATE_NEW_CONSOLE | CREATE_BREAKAWAY_FROM_JOB, NULL, NULL, &si, &pi) &&
+        !CreateProcessW(NULL, line, NULL, NULL, FALSE, CREATE_NEW_CONSOLE, NULL, NULL, &si, &pi))
+    {
+        fprintf(stderr, "[menu] tourney update: could not start the updater (%lu)\n", GetLastError());
+        return 0;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 1;
+}
+
+/* Starts the updater, which waits for this game to end (1: the caller quits the game); 0 and why in msg when it can't. */
+static int tourney_update_run(char *msg, size_t size)
+{
+    wchar_t root[MAX_PATH], q[MAX_PATH + 2], f[MAX_PATH + 64], tmp[MAX_PATH + 64], sys[MAX_PATH], cmd[4 * MAX_PATH + 256];
+    DWORD n = GetFullPathNameW(L".", MAX_PATH, root, NULL);   /* (the game runs in the OpenSmash folder: gpu_news.c) */
+    if (n && n < MAX_PATH - 40)
+    {
+        _snwprintf(f, MAX_PATH + 63, L"%ls\\build\\ssbu.exe", root);
+        f[MAX_PATH + 63] = 0;
+    }
+    if (!n || n >= MAX_PATH - 40 || !tu_exists(f))
+    {
+        snprintf(msg, size, "%s", ui_text("This game's folder was not found: update with the tourney's setup command instead"));
+        return 0;
+    }
+    if (root[n - 1] == L'\\')
+        n--;   /* (a drive's top, C:\ : C: alone would be the drive's current folder) */
+    _snwprintf(q, MAX_PATH + 1, L"%.*ls%ls", (int)n, root, root[n] == L'\\' ? L"\\." : L"");   /* (no \ before a closing quote) */
+    q[MAX_PATH + 1] = 0;
+    UINT k = GetSystemDirectoryW(sys, MAX_PATH);
+    _snwprintf(f, MAX_PATH + 63, L"%ls\\Tourney\\tourney\\update.ps1", q);
+    f[MAX_PATH + 63] = 0;
+    if (tu_exists(f))
+    {
+        wchar_t ps[MAX_PATH + 64] = L"powershell.exe";
+        if (k && k < MAX_PATH)
+        {
+            _snwprintf(ps, MAX_PATH + 63, L"%ls\\WindowsPowerShell\\v1.0\\powershell.exe", sys);
+            ps[MAX_PATH + 63] = 0;
+            if (!tu_exists(ps))
+                wcscpy(ps, L"powershell.exe");
+        }
+        DWORD t = GetTempPathW(MAX_PATH, tmp);
+        const wchar_t *script = f;   /* (the copy in %TEMP%: the update replaces <root>\Tourney; else the one there) */
+        if (t && t < MAX_PATH && (wcscat(tmp, L"tourney_update.ps1"), CopyFileW(f, tmp, FALSE)))
+            script = tmp;
+        _snwprintf(cmd, sizeof cmd / sizeof *cmd - 1, L"\"%ls\" -NoProfile -ExecutionPolicy Bypass -File \"%ls\" -Folder \"%ls\" -WaitPid %lu -Restart",
+                   ps, script, q, GetCurrentProcessId());
+        cmd[sizeof cmd / sizeof *cmd - 1] = 0;
+        if (!tu_spawn(cmd))
+        {
+            snprintf(msg, size, "%s", ui_text("The tourney updater did not start: run Update Tourney.bat in the OpenSmash folder"));
+            return 0;
+        }
+        fprintf(stderr, "[menu] tourney update: started update.ps1, the game quits\n");
+        return 1;
+    }
+    /* (an install from before update.ps1: its Update Tourney.bat, which refuses while the game runs - started a few seconds on) */
+    _snwprintf(f, MAX_PATH + 63, L"%ls\\Update Tourney.bat", q);
+    f[MAX_PATH + 63] = 0;
+    if (tu_exists(f))
+    {
+        wchar_t cmdexe[MAX_PATH + 64] = L"cmd.exe";
+        if (k && k < MAX_PATH)
+        {
+            _snwprintf(cmdexe, MAX_PATH + 63, L"%ls\\cmd.exe", sys);
+            cmdexe[MAX_PATH + 63] = 0;
+        }
+        _snwprintf(cmd, sizeof cmd / sizeof *cmd - 1, L"\"%ls\" /d /c \"ping -n 6 127.0.0.1 >nul & \"%ls\"\"", cmdexe, f);
+        cmd[sizeof cmd / sizeof *cmd - 1] = 0;
+        if (!tu_spawn(cmd))
+        {
+            snprintf(msg, size, "%s", ui_text("The tourney updater did not start: run Update Tourney.bat in the OpenSmash folder"));
+            return 0;
+        }
+        fprintf(stderr, "[menu] tourney update: started Update Tourney.bat, the game quits\n");
+        return 1;
+    }
+    snprintf(msg, size, "%s", ui_text("No tourney updater in this folder: run the tourney's setup command again"));
+    return 0;
+}
+#endif
+
 /* The per-controller rows (the ones that write this pad's [section] of controllers.ini) say which section: "[...]" in the note. */
 static void set_pad_notes(const PadInfo *pad)
 {
@@ -1768,6 +2090,9 @@ static void build(void)
         snprintf(r->value, sizeof r->value, "%d%%", audio_master_volume());
         note_env(r, "SSBU_VOLUME");
     }
+#ifdef _WIN32
+        tourney_row();
+#endif
         add(R_RESTART, K_ACTION, W_NONE, "Restart the game", "Starts the game again (for the settings with an amber square). A match in progress is lost.");
         add(R_QUIT, K_ACTION, W_NONE, "Quit the game", "Closes the game. A match in progress is lost.");
 #ifdef __APPLE__
@@ -2662,6 +2987,9 @@ static void action(const Row *row)
         confirm = row->id;
         break;
 #ifdef _WIN32
+    case R_TOURNEY:
+        tourney_pressed();
+        break;
     case R_OPEN_LOGS:
     { /* Explorer on build\ with play.log selected (the launcher writes it; the game runs in the project's folder) */
         wchar_t path[MAX_PATH], cmd[MAX_PATH + 32];
@@ -3031,6 +3359,16 @@ static void event(int ev, unsigned ch)
             confirm = 0;
             if (what == R_RESTART)
                 settings_restart();
+#ifdef _WIN32
+            else if (what == R_TOURNEY)
+            {
+                char why[240];
+                if (tourney_update_run(why, sizeof why))
+                    quit_now();   /* (the updater waits for this game to end) */
+                else
+                    menu_toast_for(why, 8000);
+            }
+#endif
             else if (what != R_QUIT)
                 do_reset(what);
             else
@@ -3591,6 +3929,14 @@ int menu_frame(int *overlay, int f3)
     if (!ui_locale_initialized) ui_locale_load(display_ini_path());
     ULONGLONG now = GetTickCount64();
     overlay_on = overlay;
+#ifdef _WIN32
+    static int tourney_looked;
+    if (!tourney_looked)
+    {
+        tourney_looked = 1;
+        tu_start();   /* (a thread of its own: tourney_row) */
+    }
+#endif
     for (u32 s = 0; s < PAD_SLOTS; s++)
         pad_info(s, &pads[s]);
     npads_connected = 0;
@@ -5151,12 +5497,14 @@ void menu_draw(float w, float h)
         float bw = 820 * s;
         const char *q = confirm == R_RESTART        ? "Start the game again?"
                         : confirm == R_QUIT         ? "Quit the game?"
+                        : confirm == R_TOURNEY      ? "Update the tourney now?"
                         : confirm == R_REMAP_RESET  ? "Reset buttons to defaults?"
                         : confirm == R_STICKS_RESET ? "Reset sticks to defaults?"
                         : confirm == R_RUMBLE_RESET ? "Reset rumble to defaults?"
                         : confirm == R_KEYS_RESET   ? "Reset keyboard keys to defaults?"
                                                     : "Reset controller to defaults?";
         const char *q2 = confirm == R_RESTART || confirm == R_QUIT ? "A match in progress is lost."
+                         : confirm == R_TOURNEY      ? "The game closes, a window downloads and installs the newest tourney, then the launcher starts again. A match in progress is lost."
                          : confirm == R_REMAP_RESET  ? "Every button of this controller goes back to its default control."
                          : confirm == R_STICKS_RESET ? "Dead zone, range, calibration and stick taunts (and a GameCube adapter's scaling) go back to the defaults."
                          : confirm == R_RUMBLE_RESET ? "Rumble goes back on, at this controller's default strength."

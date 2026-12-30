@@ -11,6 +11,8 @@
 #   -Server      (the organizer) the game started as the tourney's server member, in a relay room.
 #   -Folder      the OpenSmash folder (else found: this script's folders, the launcher's project_folder.txt, OpenSmash.exe
 #                running or its shortcuts, common folders, then a folder picker).
+#   -Find        only say the OpenSmash folder found, as a line FOLDER=<dir> (exit 0; none: exit 2), the folder picker
+#                only with -Pick (tools/tourney_update.ps1, the first-time setup).
 #
 # What it does not write, on purpose:
 #  - build\build_commit.txt (runtime_fetch.py placed() writes the runtime's commit there): our commit is not the sources',
@@ -22,7 +24,9 @@
 param(
     [switch]$Uninstall,
     [switch]$Server,
-    [string]$Folder
+    [string]$Folder,
+    [switch]$Find,
+    [switch]$Pick
 )
 
 $ErrorActionPreference = 'Stop'
@@ -112,6 +116,7 @@ function Find-Install {
     # a release install first (it has the game library), else the first found (said below why it cannot take this)
     foreach ($f in $found) { if (Test-Path -LiteralPath (Join-Path $f 'build\ssbu_game.dll')) { return $f } }
     if ($found.Count -gt 0) { return $found[0] }
+    if ($Find -and -not $Pick) { return $null }
     Say 'OpenSmash was not found by itself. Choose your OpenSmash folder (the one with OpenSmash.exe and the build folder).'
     Add-Type -AssemblyName System.Windows.Forms
     while ($true) {
@@ -300,6 +305,41 @@ function Move-HdrNote([string]$root, [datetime]$old, [datetime]$new) {
     } catch { }
 }
 
+# (every file under $from into $to, folders made, the downloaded mark taken off)
+function Copy-Tree([string]$from, [string]$to) {
+    $n = ([IO.Path]::GetFullPath($from)).TrimEnd('\', '/').Length + 1
+    foreach ($f in @(Get-ChildItem -LiteralPath $from -Recurse -File -Force)) {
+        $dst = Join-Path $to $f.FullName.Substring($n)
+        [void][IO.Directory]::CreateDirectory((Split-Path -Parent $dst))
+        Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
+        try { Unblock-File -LiteralPath $dst } catch { }
+    }
+}
+
+# The unzipped zip this script runs from, kept in <OpenSmash>\Tourney: Tourney Server.bat for the organizer, and
+# tourney\update.ps1, which the game's tourney update button and Update Tourney.bat run. Only the zip's own files (it may
+# have been unzipped straight into Downloads), and not when it is that folder already or holds it (unzipped into the
+# OpenSmash folder itself), nor from the repo's tools\.
+function Keep-Zip([string]$root) {
+    if ((Split-Path -Leaf $PSScriptRoot) -ne 'tourney' -or -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'version.txt'))) { return }
+    $sep = [IO.Path]::DirectorySeparatorChar
+    $zip = ([IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))).TrimEnd('\', '/')
+    $keep = ([IO.Path]::GetFullPath((Join-Path $root 'Tourney'))).TrimEnd('\', '/')
+    if ($zip -ieq $keep -or ($keep + $sep).StartsWith($zip + $sep, [StringComparison]::OrdinalIgnoreCase) -or
+        ($zip + $sep).StartsWith($keep + $sep, [StringComparison]::OrdinalIgnoreCase)) { return }
+    try {
+        [void][IO.Directory]::CreateDirectory($keep)
+        foreach ($n in @('Install Tourney.bat', 'Uninstall Tourney.bat', 'Update Tourney.bat', 'Tourney Server.bat', 'README.txt')) {
+            $f = Join-Path $zip $n
+            if (Test-Path -LiteralPath $f) {
+                Copy-Item -LiteralPath $f -Destination (Join-Path $keep $n) -Force
+                try { Unblock-File -LiteralPath (Join-Path $keep $n) } catch { }
+            }
+        }
+        Copy-Tree $PSScriptRoot (Join-Path $keep 'tourney')
+    } catch { Say "(the tourney files could not be kept in ${keep}: $($_.Exception.Message))" }
+}
+
 function Install([string]$root) {
     $build = Join-Path $root 'build'
     $exe = Join-Path $build 'ssbu.exe'
@@ -417,6 +457,7 @@ function Install([string]$root) {
                "Wait for a tourney zip made for your OpenSmash version, or ask the organizer.")
     }
     if (Test-Path -LiteralPath $last) { Remove-Item -LiteralPath $last -Recurse -Force }
+    Keep-Zip $root
     # (Update Tourney.bat in the OpenSmash folder: later updates are one double-click)
     $upd = Join-Path (Split-Path -Parent $PSScriptRoot) 'Update Tourney.bat'
     if (Test-Path -LiteralPath $upd) {
@@ -517,6 +558,11 @@ function Start-Server([string]$root) {
 }
 
 try {
+    if ($Find) {
+        $root = Find-Install
+        if ($root) { Write-Output "FOLDER=$root"; exit 0 }
+        exit 2
+    }
     $root = Find-Install
     if ($Uninstall) { Uninstall-Tourney $root }
     elseif ($Server) { Start-Server $root }

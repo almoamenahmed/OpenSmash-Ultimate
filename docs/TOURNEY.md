@@ -5,7 +5,32 @@ server, everyone else plays as usual. It comes as **OpenSmash-Tourney.zip**, for
 launcher (`build\ssbu_game.dll` there): no rebuild, no settings to type. Newest: `https://github.com/almoamenahmed/OpenSmash-Ultimate/releases/latest/download/OpenSmash-Tourney.zip`
 (made by `.github/workflows/tourney-release.yml` from a `tourney-v<n>` tag).
 
-- **Install:** close the game, unzip anywhere, double-click `Install Tourney.bat`. It finds OpenSmash (or asks for its
+### First-time setup (one command)
+
+OpenSmash itself must be installed first with its own launcher (it needs your own game dump: see
+[INSTALL.md](INSTALL.md)). Then close the game, open PowerShell (Start menu, type `powershell`) and paste:
+
+```powershell
+[Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/almoamenahmed/OpenSmash-Ultimate/releases/latest/download/tourney-setup.ps1 | iex
+```
+
+It downloads the newest zip, finds your OpenSmash (or asks for its folder), installs tourney mode as `Install Tourney.bat`
+does below, and keeps the unzipped files in `<OpenSmash>\Tourney` (`Tourney Server.bat` there for the organizer) and
+`Update Tourney.bat` in the OpenSmash folder. Found no OpenSmash at all, it says so and changes nothing.
+(The first part of the line turns on TLS 1.2, which Windows PowerShell 5.1 may not use by itself for GitHub.)
+
+### Updating
+
+- **In the game:** the tourney update button in the game's menu (Esc / Home button). The game starts the updater and
+  closes; the updater waits for it, installs the newest tourney version if there is one, and starts the OpenSmash launcher again
+  (when it is not still open).
+- **Or** double-click `Update Tourney.bat` in the OpenSmash folder. Both run `<OpenSmash>\Tourney\tourney\update.ps1`
+  (copied to `%TEMP%` first, as the update replaces it); without it, the bat downloads the newest one.
+- Running the one-command setup again does the same.
+
+### Details
+
+- **Install by hand:** close the game, unzip anywhere, double-click `Install Tourney.bat`. It finds OpenSmash (or asks for its
   folder), keeps the current `build\ssbu.exe` and `SDL3.dll` in `build\pre-tourney`, puts the tourney runtime in place
   for your `build\isa.txt` and checks it loads your game (`ssbu --game-library`); if not, it puts yours back.
 - **Play:** start OpenSmash as usual, join the room, then Online > Tourney. Open it once the organizer's game is in the
@@ -16,9 +41,9 @@ launcher (`build\ssbu_game.dll` there): no rebuild, no settings to type. Newest:
   like everyone; a game that Hosts the room itself (launcher Host) is not found by the others' Online > Tourney.
   While the organizer's game is in the room, every member's Online menus go to its game server, so keep it there for
   tourney nights only, or use a room of its own for them.
-- **Update:** double-click `Update Tourney.bat` in the OpenSmash folder (Install puts it there): it downloads the
-  newest zip, installs it if it differs from the exe in place (or the launcher put its own back, e.g. after rebuilding
-  HDR's plugins), and keeps the unzipped files in `<OpenSmash>\Tourney` (`Tourney Server.bat` for the organizer).
+- **Update** (see Updating): the updater downloads the newest zip, installs it if it differs from the exe in place (or
+  the launcher put its own back, e.g. after rebuilding HDR's plugins), and keeps the unzipped files in
+  `<OpenSmash>\Tourney` (`Tourney Server.bat` for the organizer).
 - **OpenSmash version:** tourney v11 and later are built on OpenSmash 0.6.5 (v1-v10 on 0.6.3). Everyone in the room -
   players, the organizer and the relay host - needs the same OpenSmash version (the room refuses other simulation
   versions) and the same tourney version: update OpenSmash in its launcher first, then `Update Tourney.bat`.
@@ -29,5 +54,7 @@ launcher (`build\ssbu_game.dll` there): no rebuild, no settings to type. Newest:
 - **After an OpenSmash update** (which puts its own runtime back): run `Install Tourney.bat` again. It refuses if the
   new version does not match - nothing changes then; wait for a new tourney zip.
 
-Logic: `tools/tourney_install.ps1` (`tourney\install.ps1` in the zip). The runtime is built with
+Logic: `tools/tourney_install.ps1` (`tourney\install.ps1` in the zip) and `tools/tourney_update.ps1` (the updater and
+first-time setup: `tourney\update.ps1` in the zip, the release asset `tourney-setup.ps1`; its parameters are at its
+top). The runtime is built with
 `SSBU_BUILD_COMMIT_CHECK=0` and dated at install, so the launcher does not ask to rebuild it (tools/build_commit.py).

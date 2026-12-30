@@ -515,7 +515,8 @@ class Pages(MenuTest):
         m.type('4')
         keys = (['F1, Cmd+1', 'F2, Cmd+2', 'F3, Cmd+3', 'Option+Return'] if sys.platform == 'darwin'
                 else ['F1', 'F2', 'F3', 'F11, Alt+Enter'])
-        self.assertEqual(m.labels(), ['Interface language', 'Game language', 'Volume', 'Restart the game', 'Quit the game', 'Esc / Home button', *keys, 'Game version', 'OpenSmash (recomp)', 'Launcher'])
+        self.assertEqual(m.labels(), ['Interface language', 'Game language', 'Volume', *(['Tourney update'] if os.name == 'nt' else []),   # (Windows only)
+                                      'Restart the game', 'Quit the game', 'Esc / Home button', *keys, 'Game version', 'OpenSmash (recomp)', 'Launcher'])
 
     def test_show_fps_has_three_steps(self):
         """Display > Show FPS: Off, FPS, Details, saved as overlay = 0, 1, 2 (the launcher's row has the same three)."""

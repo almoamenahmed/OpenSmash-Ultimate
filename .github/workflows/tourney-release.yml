@@ -6,7 +6,8 @@
 # (tools/build_commit.py reason, OpenSmash.Core/BuildCommit.cs Behind) and does not take the dropped-in exe for a build
 # that is behind its sources; tools/tourney_install.ps1 dates it after them. A tag tourney-v<n> publishes the zip as the latest
 # release, so .../releases/latest/download/OpenSmash-Tourney.zip stays the link to give; a workflow_dispatch run only
-# leaves it as an artifact.
+# leaves it as an artifact. Each release also has tools/tourney_update.ps1 as the asset tourney-setup.ps1 (the one-command
+# first-time setup: irm .../releases/latest/download/tourney-setup.ps1 | iex), which is tourney\update.ps1 in the zip.
 name: Tourney release
 
 # (a push to the branch "tourney" publishes: the tag tourney-v<n> is made here, <n> from tools/tourney_version.txt)
@@ -97,8 +98,9 @@ jobs:
         with:
           path: dist
 
-      # Install Tourney.bat, Uninstall Tourney.bat, Tourney Server.bat, README.txt, tourney\install.ps1,
-      # tourney\version.txt, tourney\<isa>\{ssbu.exe,SDL3.dll,isa.txt,commit.txt}
+      # Install Tourney.bat, Uninstall Tourney.bat, Tourney Server.bat, Update Tourney.bat, README.txt,
+      # tourney\install.ps1, tourney\update.ps1, tourney\version.txt, tourney\<isa>\{ssbu.exe,SDL3.dll,isa.txt,commit.txt};
+      # beside the zip, tourney-setup.ps1 (= tourney\update.ps1) and SHA256SUMS
       - name: Assemble OpenSmash-Tourney.zip
         run: |
           set -euo pipefail
@@ -114,6 +116,8 @@ jobs:
             sed 's/\r*$/\r/' "launchers/$f" > "$pkg/$f"
           done
           sed 's/\r*$/\r/' tools/tourney_install.ps1 > "$pkg/tourney/install.ps1"
+          sed 's/\r*$/\r/' tools/tourney_update.ps1 > "$pkg/tourney/update.ps1"
+          cp "$pkg/tourney/update.ps1" "$RUNNER_TEMP/tourney-setup.ps1"
           printf '%s\r\n' "$version" > "$pkg/tourney/version.txt"
           for isa in avx2 x86-64-v2; do
             mkdir -p "$pkg/tourney/$isa"
@@ -126,10 +130,15 @@ jobs:
           OpenSmash tourney mode ($version): Online > Tourney with a bracket, played in your usual private room.
           For an OpenSmash installed with its launcher (OpenSmash.exe).
 
-          Install
+          Install (one command, nothing to unzip): open PowerShell (Start menu, type powershell) and paste
+            [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/tourney-setup.ps1 | iex
+          It downloads this zip, finds your OpenSmash and installs it, as below.
+
+          Or by hand
             1. Close the game. Unzip this anywhere (e.g. Downloads).
             2. Double-click "Install Tourney.bat". It finds your OpenSmash (or asks for its folder),
                keeps your current game files in build\pre-tourney, and checks the new ones fit.
+            OpenSmash itself must be installed first, with its own launcher (OpenSmash.exe).
 
           Play
             Start OpenSmash as usual, join the room, then Online > Tourney.
@@ -140,8 +149,9 @@ jobs:
           Uninstall
             Double-click "Uninstall Tourney.bat": your original files come back.
 
-          Updates: double-click "Update Tourney.bat" in your OpenSmash folder (Install puts it there):
-            it downloads the latest tourney zip and installs it.
+          Updates: the tourney update button in the game's menu (Esc), or double-click "Update Tourney.bat"
+            in your OpenSmash folder (Install puts it there): it downloads the latest tourney zip and installs it.
+            The unzipped files are kept in <OpenSmash>\Tourney (Tourney Server.bat for the organizer).
 
           After an OpenSmash update, run "Update Tourney.bat" again. If it says the tourney build
           does not fit your version, nothing changed: wait for a new tourney zip.
@@ -149,7 +159,7 @@ jobs:
           cd "$pkg"
           zip -r -X "$RUNNER_TEMP/OpenSmash-Tourney.zip" .
           cd "$RUNNER_TEMP"
-          sha256sum OpenSmash-Tourney.zip > SHA256SUMS
+          sha256sum OpenSmash-Tourney.zip tourney-setup.ps1 > SHA256SUMS
           cat SHA256SUMS
           unzip -l OpenSmash-Tourney.zip
 
@@ -158,6 +168,7 @@ jobs:
           name: OpenSmash-Tourney
           path: |
             ${{ runner.temp }}/OpenSmash-Tourney.zip
+            ${{ runner.temp }}/tourney-setup.ps1
             ${{ runner.temp }}/SHA256SUMS
 
       - name: Release
@@ -168,11 +179,14 @@ jobs:
           cd "$RUNNER_TEMP"
           # (a re-run of the job for the same tag: the release is there already, its files replaced)
           if gh release view "${TOURNEY_TAG}" --repo "${GITHUB_REPOSITORY}" > /dev/null 2>&1; then
-            gh release upload "${TOURNEY_TAG}" --repo "${GITHUB_REPOSITORY}" --clobber OpenSmash-Tourney.zip SHA256SUMS
+            gh release upload "${TOURNEY_TAG}" --repo "${GITHUB_REPOSITORY}" --clobber OpenSmash-Tourney.zip tourney-setup.ps1 SHA256SUMS
             exit 0
           fi
           gh release create "${TOURNEY_TAG}" --repo "${GITHUB_REPOSITORY}" --title "Tourney ${TOURNEY_TAG#tourney-v}" --target "${GITHUB_SHA}" --latest \
             --notes "Tourney mode for OpenSmash installed with its launcher (commit ${GITHUB_SHA}).
-          Download OpenSmash-Tourney.zip, unzip it, double-click Install Tourney.bat. Then start OpenSmash as usual, join the room, Online > Tourney.
+          First time (OpenSmash installed with its launcher): open PowerShell and paste
+          [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/tourney-setup.ps1 | iex
+          (or download OpenSmash-Tourney.zip, unzip it, double-click Install Tourney.bat). Then start OpenSmash as usual, join the room, Online > Tourney.
+          Updates: the tourney update button in the game's menu (Esc), or Update Tourney.bat in the OpenSmash folder.
           Always the newest: https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/OpenSmash-Tourney.zip" \
-            OpenSmash-Tourney.zip SHA256SUMS
+            OpenSmash-Tourney.zip tourney-setup.ps1 SHA256SUMS
