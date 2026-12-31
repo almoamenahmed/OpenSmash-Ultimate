@@ -24,7 +24,8 @@ class TourneyReady(unittest.TestCase):
         self.assertEqual(ovl.count('!fping && !srch && !msg && !tw) return'), 2)
         w = body(ovl, 'static int tourney_wanted(void) {')
         self.assertIn('online_tourney_wait_text(tw_text, sizeof tw_text)', w)
-        self.assertIn('!game_fight_on()', w)
+        self.assertIn('!rb_net_match_on()', w)
+        self.assertNotIn('game_fight_on', w)
         self.assertNotIn('display_net_ping', w)
         self.assertIn('ui_text_columns(tw_text)', body(ovl, 'static void tourney_box(float w, float top) {'))
         self.assertIn('int online_tourney_wait_text(char *out, size_t n) { (void)out; (void)n; return 0; }', read('tools/dev/ui_overlay_test.c'))
@@ -55,7 +56,8 @@ class TourneyReady(unittest.TestCase):
         self.assertIn('if (s->now - g->room_at > T201_ROOM_STALE)', view)
         tick = body(core, 'void nex_t201_tick(NexServer *s) {')
         self.assertIn('int all = expected >= 2 && joined >= expected', tick)
-        self.assertIn('if (t->np < 2) {', tick)
+        self.assertIn('if (t->np < (key ? key : 2) || t->np < 1) {', tick)
+        self.assertIn('nex_t201_start_now(ns, 1);', read('runtime/hle_online.c'))
 
     def test_mods_differ_is_a_warning_in_a_tourney(self):
         """(v17) 0.6.6's mods check: a Tourney match is played with a warning, as a Battle Arena's (else both players

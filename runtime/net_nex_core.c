@@ -2161,7 +2161,7 @@ void nex_t201_room(NexServer *s, const uint32_t *ips, int n) {
     g->nroom = n;
     g->room_at = s->now;
 }
-void nex_t201_start_now(NexServer *s) { t201_of(s)->start_now = 1; }
+void nex_t201_start_now(NexServer *s, int min) { t201_of(s)->start_now = min < 1 ? 1 : min; }
 int nex_t201_wait(NexServer *s, const uint32_t *ips, int n, uint8_t *flags, int *expected, int *joined, double *fallback_in) {
     struct T201 *g = s->t201;
     if (!g) return 0;
@@ -2188,8 +2188,8 @@ void nex_t201_tick(NexServer *s) {
             for (T201Tourney *t = g->list, *nx; t; t = nx) {
                 nx = t->next;
                 if (t->is_auto || t->phase != T201_FILLING) continue;
-                if (t->np < 2) {
-                    if (key) nex_log(s, 1, "201 tourney %u: the start key: %d player%s in its waiting room, not started (2 or more)", t->tid, t->np, t->np == 1 ? "" : "s");
+                if (t->np < (key ? key : 2) || t->np < 1) {
+                    if (key) nex_log(s, 1, "201 tourney %u: the start key: %d player%s in its waiting room, not started (%d or more)", t->tid, t->np, t->np == 1 ? "" : "s", key);
                     continue;
                 }
                 nex_log(s, 1, "201 tourney %u: %s: started with %d player%s", t->tid,

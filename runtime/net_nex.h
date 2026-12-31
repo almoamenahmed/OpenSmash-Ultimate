@@ -163,7 +163,7 @@ void nex_server_tick(NexServer *s, double now);
 /* (tourney v16, the ready list; hle_online.c, under its lock) The relay room's members, each second: a bracket starts
  * once every member not in a running tourney joined (2 or more), else SSBU_T201_FILL_SECONDS after its first join. */
 void nex_t201_room(NexServer *s, const uint32_t *ips, int n);
-void nex_t201_start_now(NexServer *s);   /* (the organizer's key: every waiting room of 2 or more starts at the next tick) */
+void nex_t201_start_now(NexServer *s, int min);   /* (the organizer's key: every waiting room of min (1, 2) or more players starts at the next tick) */
 /* The waiting rooms' players in all (0: none filling), and for each of ips (the room, as nex_t201_room) flags[i]:
  * 1 joined, 2 in a running tourney; *expected members not 2, *joined of those joined, *fallback_in seconds to the
  * earliest fill timer (-1 none). */

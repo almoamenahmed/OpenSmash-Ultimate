@@ -71,7 +71,8 @@ does below, and keeps the unzipped files in `<OpenSmash>\Tourney` (`Tourney Serv
   shows a box at the top right: "Tourney: 6 / 8 ready", who is still to join ("you" if it is you) and when it starts
   anyway. "Everyone" is the relay room's members (the organizer's and the relay host's games too) not still in a running
   tourney. The bracket starts as soon as all of them joined (2 or more); the organizer can start it at once with **F12**
-  in the server game (2 or more joined); else it starts 10 minutes after the first join (`SSBU_T201_FILL_SECONDS=600`).
+  in the server game (2 or more joined; alone, F12 twice within 5 s); the box shows in the waiting room's practice fight
+  too (not in an online match); else it starts 10 minutes after the first join (`SSBU_T201_FILL_SECONDS=600`).
   Someone in the room who will not play: press F12. Players on an older tourney version see no box.
 - **After a match (v14):** the loser's game leaving the match first used to make the winner's game, still on its results,
   take a connection error (-987) at the results' end and leave the tourney - its win then a forfeit. That error is no

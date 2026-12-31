@@ -415,7 +415,7 @@ static int tourney_wanted(void) {
     static u64 next;
     u64 t = GetTickCount64();
     if (t >= next) { next = t + 500; tw_on = online_tourney_wait_text(tw_text, sizeof tw_text); }
-    return tw_on && !game_fight_on();
+    return tw_on && !rb_net_match_on();   /* (v17: the tourney's waiting room is a practice fight: shown there; not in an online match) */
 }
 static void tourney_box(float w, float top) {
     float size = 20, pad = 10, widest = ui_text_columns(tw_text) * size / 2;   /* (as text_sized draws: wide characters two) */

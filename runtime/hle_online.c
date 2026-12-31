@@ -1482,7 +1482,17 @@ static void roster_send(NexServer *ns, const u32 *m, int n) {   /* (tunnel_membe
         if (n > 0) nex_t201_room(ns, m, n);
         waiting = nex_t201_wait(ns, m, n, fl, &expected, &joined, &fallback);
         if (InterlockedExchange(&roster_key, 0)) {
-            if (waiting) { nex_t201_start_now(ns); menu_toast_for("Starting the tourney now (F12)", 4000); }
+            /* (v17) 2 or more: at once. 1 (the organizer alone, or testing): a second F12 within 5 s starts it anyway, as
+             * the fill timer would (byes up to the final) */
+            static u64 alone_at;
+            u64 t = GetTickCount64();
+            if (waiting >= 2) { nex_t201_start_now(ns, 2); menu_toast_for("Starting the tourney now (F12)", 4000); alone_at = 0; }
+            else if (waiting == 1 && alone_at && t - alone_at < 5000) {
+                nex_t201_start_now(ns, 1); menu_toast_for("Starting the tourney with 1 player (F12)", 4000); alone_at = 0;
+            } else if (waiting == 1) {
+                alone_at = t;
+                menu_toast_for("Only 1 player has joined the tourney: press F12 again to start anyway", 5000);
+            }
             fprintf(stderr, "[online] tourney: the organizer's F12: %s\n", waiting ? "the waiting room starts now" : "no waiting room (nothing done)");
         }
     }
