@@ -154,8 +154,10 @@ jobs:
             "Update Tourney.bat" in your OpenSmash folder (Install puts it there).
             The unzipped files are kept in <OpenSmash>\Tourney (Tourney Server.bat for the organizer).
 
-          After an OpenSmash update, run "Update Tourney.bat" again. If it says the tourney build
-          does not fit your version, nothing changed: wait for a new tourney zip.
+          Needs OpenSmash 0.6.6 or 0.6.7 (tourney v17 and later; v11-v16 were for 0.6.5).
+          After an OpenSmash update, run "Update Tourney" again (the launcher puts its own game file
+          back). If it says the tourney build does not fit your version, nothing changed: if your
+          OpenSmash is older, update it in its launcher first; if newer, wait for a new tourney zip.
           EOF
           cd "$pkg"
           zip -r -X "$RUNNER_TEMP/OpenSmash-Tourney.zip" .
@@ -185,6 +187,7 @@ jobs:
           fi
           gh release create "${TOURNEY_TAG}" --repo "${GITHUB_REPOSITORY}" --title "Tourney ${TOURNEY_TAG#tourney-v}" --target "${GITHUB_SHA}" --latest \
             --notes "Tourney mode for OpenSmash installed with its launcher (commit ${GITHUB_SHA}).
+          Needs OpenSmash 0.6.6 or 0.6.7: update OpenSmash in its launcher first (let it finish its build, close the game), then run the Update Tourney shortcut. Everyone in the room on the same version.
           First time (OpenSmash installed with its launcher): open PowerShell and paste
           [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/tourney-setup.ps1 | iex
           (or download OpenSmash-Tourney.zip, unzip it, double-click Install Tourney.bat). Then start OpenSmash as usual, join the room, Online > Tourney.

@@ -21,7 +21,7 @@ class TourneyReady(unittest.TestCase):
         ovl = read('runtime/gpu_overlay.c')
         self.assertEqual(ovl.count('int tw = !menu && tourney_wanted();'), 2)
         self.assertEqual(ovl.count('if (tw) tourney_box('), 2)
-        self.assertEqual(ovl.count('!fping && !msg && !tw) return'), 2)
+        self.assertEqual(ovl.count('!fping && !srch && !msg && !tw) return'), 2)
         w = body(ovl, 'static int tourney_wanted(void) {')
         self.assertIn('online_tourney_wait_text(tw_text, sizeof tw_text)', w)
         self.assertIn('!game_fight_on()', w)
@@ -56,6 +56,21 @@ class TourneyReady(unittest.TestCase):
         tick = body(core, 'void nex_t201_tick(NexServer *s) {')
         self.assertIn('int all = expected >= 2 && joined >= expected', tick)
         self.assertIn('if (t->np < 2) {', tick)
+
+    def test_mods_differ_is_a_warning_in_a_tourney(self):
+        """(v17) 0.6.6's mods check: a Tourney match is played with a warning, as a Battle Arena's (else both players
+        leave the bracket); SSBU_TOURNEY_MODS=stop stops it."""
+        core = read('runtime/hle_rb_core.c')
+        self.assertIn('online_mods_differ(seen[at], mode == ARENA_MELEE || (mode == TOURNEY_MELEE && !tourney_mods_stop))', core)
+        self.assertIn('tourney_mods_stop = tm && !strcmp(tm, "stop");', core)
+
+    def test_needs_newer_opensmash(self):
+        """(v17) the game library's refusal (4) reaches the game: its own message, the tag not tried by itself again"""
+        self.assertIn('if ($script:InstallCode -eq 4) { exit 4 }', read('tools/tourney_install.ps1'))
+        self.assertIn('if ($rc -eq 4) {', read('tools/tourney_update.ps1'))
+        menu = read('runtime/gpu_menu.c')
+        self.assertIn('tu_auto_mark_as(tag, 1);', menu)
+        self.assertIn('"SSBU_HEADLESS", "SSBU_VK_WARM_ONLY", "SSBU_MAKES_SAVE"', body(menu, 'static void tu_start(void)'))
 
 
 if __name__ == '__main__':

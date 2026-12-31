@@ -36,13 +36,14 @@ import time
 from collections import Counter
 
 from toolchain import (CFLAGS, CLANG, DXVK_INCLUDE, DXVK_LIBS, HOST_LINUX, KIT, ISA, ISA_TOLD, ISA_WHY, LLVM, LLVM_AR, LLVM_NM, REPO,
-                       RUNTIME, SYSROOT, TARGET, TOOLCHAIN, VKD3D_BUILD, VKD3D_SRC, compile_command, default_port,
-                       MARKS, moved_tree, read_port_stamp, run, same_path, wrapped, write_port_stamp)
+                       RUNTIME, SYSROOT, TARGET, TOOLCHAIN, VKD3D_BUILD, VKD3D_SRC, compile_command, default_port, libc,
+                       MARKS, moved_tree, read_port_stamp, run, same_path, vkd3d_current, wrapped, write_port_stamp)
 
 sys.path.insert(0, os.path.join(REPO, "tools"))
 import game_dll  # noqa: E402
 import isa  # noqa: E402
 import ladder  # noqa: E402
+import mod_code  # noqa: E402
 import objcache  # noqa: E402
 import occ_build  # noqa: E402
 import progress  # noqa: E402
@@ -76,7 +77,9 @@ CONST_KEPT = ["-Wno-everything", "-Werror=incompatible-pointer-types-discards-qu
 RUNTIME_DEFINES = ["-D_GNU_SOURCE", "-D_REENTRANT", "-DSSBU_HAVE_OPUS", "-DSSBU_HAVE_VPX", "-DSSBU_HAVE_SDL2",
                    # the Vulkan back end (gpu_vk.c), with OpenSmash's own shader translator (tools/glslang_shim.c) and
                    # vkd3d-shader behind it; it draws unless it can't, then DXVK's Direct3D 11 does
-                   "-DSSBU_HAVE_VULKAN", "-DSSBU_HAVE_VKD3D", "-DSSBU_OWN_SPIRV", "-DSSBU_NO_GLSLANG"] + RUNTIME_LENIENT + CONST_KEPT + MARKS
+                   "-DSSBU_HAVE_VULKAN", "-DSSBU_HAVE_VKD3D", "-DSSBU_OWN_SPIRV", "-DSSBU_NO_GLSLANG",
+                   # (read by nothing: with other C headers the command is another one, so the objects are made again - toolchain.libc)
+                   f"-DSSBU_GLIBC={libc() or 0}"] + RUNTIME_LENIENT + CONST_KEPT + MARKS
 SPIRV_SHIM = os.path.join(REPO, "tools", "glslang_shim.c")
 SPIRV_SHIM_HEADERS = [os.path.join(REPO, "tools", n) for n in ("hlsl_spirv.h", "spirv_simplify.h")]
 # --game-dll (tools/game_dll.py): the game's modules in LIBRARY, which the program's runtime, compiled to
@@ -105,6 +108,7 @@ LINK = 10.0               # the link and the symbol list (4 s on a fast PC)
 INFOS = {}                # object -> its ladder.Info, of each generated file to compile (game_jobs)
 BESIDE = False            # what follows the link is done beside the shaders (after_link.py)
 TIMES = None              # <out>/compile_times.json (ladder.Times), once game_jobs has read it
+FAILED = []               # (what did not compile: mod_code.again)
 STEPS = None              # the build's ladder.Ladder (main): one pace, one report
 
 
@@ -114,7 +118,7 @@ def modules():
     found = [(n, os.path.join(build, n), os.path.join(OUT, n)) for n in ("main", "subsdk0", "sdk")]
     nro = os.path.join(build, "nro")
     if os.path.isdir(nro):
-        found += [(n, os.path.join(nro, n), os.path.join(OUT, "nro", n)) for n in sorted(os.listdir(nro))
+        found += [(n, os.path.join(nro, n), os.path.join(OUT, "nro", n)) for n in sorted(set(os.listdir(nro)) - mod_code.left_out())
                   if os.path.exists(os.path.join(nro, n, "manifest.tsv"))]
     return [m for m in found if os.path.exists(os.path.join(m[1], "manifest.tsv"))]
 
@@ -469,6 +473,7 @@ def compile_all(jobs, what, shown=None):
         print(f"FAILED {src}:\n{err[:3000]}")
     if STEPS is None:
         steps.end(OUT)
+    FAILED[:] = [src for src, _err in failures]
     return not failures
 
 
@@ -628,8 +633,7 @@ def ahead():
     changes - vkd3d-shader, the runtime, the codecs. The build finds them made, and makes what is not."""
     global STEPS
     os.nice(5)   # (the reading goes first)
-    folder = os.path.join(VKD3D_BUILD, "linux")
-    if not os.path.isfile(os.path.join(folder, "libvkd3d-shader.a")) or (isa.recorded(folder) or (None,))[0] != ISA:
+    if not vkd3d_current():
         if subprocess.run([sys.executable, os.path.join(REPO, "tools", "linux", "build_vkd3d.py"), "linux"]).returncode:
             return False
     if not overlay_font():
@@ -676,6 +680,8 @@ def main():
     if not vkd3d or vkd3d[0] != ISA:
         raise SystemExit(f"vkd3d-shader is built for {vkd3d[0] if vkd3d else 'an older version'}, the game for {ISA}: "
                          "run tools/linux/build_vkd3d.py linux")
+    if not vkd3d_current():
+        raise SystemExit("vkd3d-shader is built with another C library's headers: run tools/linux/build_vkd3d.py linux")
     print(f"instruction set: {ISA} ({ISA_WHY})")
     dxvk_libs()
     if not modules():
@@ -701,15 +707,17 @@ def main():
     if not runtime_only:
         early_shaders()
     with progress.Line(shown.status, title="building ssbu"):
+        stopped = False
         try:
             if not compile_all(rt, "runtime", shown):
                 return False
             if runtime_only:
                 return True
-            if not compile_all(game, "game", shown):
-                return False
+            stopped = not compile_all(game, "game", shown)
         finally:
             STEPS.end(OUT)
+        if stopped:
+            return mod_code.again(PORT, FAILED) == 0
         shown.begin("link")
         ok = link()
         shown.end("link")

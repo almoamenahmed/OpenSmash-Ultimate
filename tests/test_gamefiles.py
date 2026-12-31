@@ -21,6 +21,16 @@ def record(name, kind, app=APP, type='program', container=None, version=None):
             'romfs': 'plain', 'content_id': None, 'size': 1, 'display_version': None, 'game': None}
 
 
+class OtherUpdateTests(unittest.TestCase):
+    def test_another_games_update_is_named(self):
+        """13.0.5 is asked for and the folder has another game's update (0.6.4): said, with its file. Not when the game's own is there too."""
+        other = record('u.nca', 'update', 0x0100152000022000, container='someone.nsp')
+        said = gamefiles.other_update([record('b.nca', 'base'), other])
+        self.assertIn("The update that is there, someone.nsp, is another game's (0100152000022000), not Super Smash Bros. Ultimate's (01006A800016E000).", said)
+        self.assertEqual(gamefiles.other_update([record('b.nca', 'base'), record('v.nca', 'update'), other]), '')
+        self.assertEqual(gamefiles.other_update([record('b.nca', 'base'), record('c.nca', 'base', 0x0100152000022000)]), '')
+
+
 class TitleIdTests(unittest.TestCase):
     def test_kinds(self):
         self.assertEqual(gamefiles.kind_of(APP), 'base')
@@ -259,6 +269,27 @@ class IncompleteTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as e:
             list(nca.pfs0_entries(wrong))
         self.assertIn('wrong key?', str(e.exception))
+
+    def test_scan_records_looping_romfs_as_unread(self):
+        import struct as st
+        with tempfile.TemporaryDirectory(prefix='gamefiles-loop-') as tmp:
+            root = Path(tmp)
+            (root / 'prod.keys').write_text('header_key = ' + '00' * 32 + '\n')
+            start = 0xC00
+            romfs = st.pack('<10Q', 0x50, 0x50, 0, 0x50, 0x18, 0x68, 0, 0x68, 0x20, 0x100) + bytes(0x38)
+            hdr = bytearray(start)
+            hdr[0x200:0x204] = b'NCA3'
+            hdr[0x205] = 2   # Control NCA (plaintext)
+            st.pack_into('<QQ', hdr, 0x208, start + len(romfs), APP)
+            st.pack_into('<II', hdr, 0x240, start // 0x200, (start + len(romfs)) // 0x200)
+            fsh = 0x400
+            hdr[fsh + 0x02], hdr[fsh + 0x03], hdr[fsh + 0x04] = 0, 3, 1   # RomFS, IVFC, None
+            st.pack_into('<QQ', hdr, fsh + 0x18 + 5 * 0x18, 0, len(romfs))
+            (root / 'control.nca').write_bytes(bytes(hdr) + romfs)
+            result = gamefiles.scan(str(root), str(root))
+            self.assertEqual(result['contents'], [])
+            self.assertEqual(len(result['unread']), 1)
+            self.assertIn('control.nca', result['unread'][0])
 
 
 class FolderTests(unittest.TestCase):

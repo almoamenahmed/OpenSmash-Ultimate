@@ -440,12 +440,13 @@ int display_movie_playing(void) {
     }
     return playing;
 }
+int game_fight_stale(void);  /* (hle_fight_test.c: a fight left from its pause menu keeps its flag) */
 int display_refresh_mult(void) {
     load();
     int fps = display_frame_rate(), m = fps >= 240 ? 4 : fps >= 120 ? 2 : 1;
     if (m == 1 || display_frame_rate_refused) return 1;
-#ifndef _WIN32
-    return 1;   /* (120/240 are Windows-only for now: net_match_now() does not see every networked match elsewhere) */
+#ifdef __APPLE__
+    return 1;   /* (120/240 are for Windows and Linux: net_match_now() sees no networked match on macOS, host.c) */
 #endif
     static int runahead = -1;
     if (runahead < 0) { const char *e = getenv("SSBU_RUNAHEAD"); runahead = e && *e ? atoi(e) > 0 : 0; }
@@ -454,7 +455,7 @@ int display_refresh_mult(void) {
     if (net_match_now()) { net_fight = 1; return 1; }
     if (net_fight) { if (game_fight_on()) return 1; net_fight = 0; }
     if (display_movie_playing()) return 1;   /* (a movie: at the game's own 60, display_movie_job) */
-    return game_fight_on() && !menu_is_open() ? m : 1;   /* (#695: menus at 60, the higher rate in offline fights) */
+    return game_fight_on() && !game_fight_stale() && !menu_is_open() ? m : 1;   /* (#695: menus at 60, the higher rate in offline fights) */
 }
 Pacing display_pacing(void) { load(); return cfg.pacing; }
 const char *display_gpu(void) { load(); return cfg.gpu; }
@@ -1194,6 +1195,9 @@ static int vblank_tick(int mult) {
 #endif
 
 static volatile LONG64 tick_stretch_us;   /* (display_tick_stretch: owed to the clock's schedule, us) */
+static volatile LONG64 tick_sooner_us;
+/* (delayed spectating) the next tick that much sooner: only where the clock paces the ticks, not a monitor */
+void display_tick_sooner(double ms) { if (ms > 0 && !(cfg.pacing == PACING_DISPLAY && vblank_hz)) InterlockedExchange64(&tick_sooner_us, (LONG64)(ms * 1000)); }
 static double tick_owed;   /* (display pacing: what is owed short of one of the monitor's refreshes, ms; the main thread's) */
 /* Returns 1 when a whole 60 Hz refresh is owed on a 60 Hz monitor held to it: the caller leaves one out (ipc_vi.c's
  * rb_vsync_skip, which this file does not link against). */
@@ -1277,7 +1281,9 @@ void display_wait_tick(void) {
     }
     ticks++;
     {   LONG64 st = InterlockedExchange64(&tick_stretch_us, 0);   /* (rollback's time sync: this refresh and the next ones later) */
-        if (st > 0) base.QuadPart += st * freq.QuadPart / 1000000; }
+        if (st > 0) base.QuadPart += st * freq.QuadPart / 1000000;
+        LONG64 so = InterlockedExchange64(&tick_sooner_us, 0);   /* (a watcher behind the players' match) */
+        if (so > 0) base.QuadPart -= (so > 2000 ? 2000 : so) * freq.QuadPart / 1000000; }
     long long due = base.QuadPart + ticks * freq.QuadPart / rate;
     for (;;) {
         QueryPerformanceCounter(&now);

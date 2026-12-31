@@ -104,9 +104,25 @@ def standard(tree):
     return [("(standard) " + n, os.path.join(folder, n)) for n in names]
 
 
+@functools.lru_cache(maxsize=None)
+def _imports(path, _size, _written):
+    from nso import Module
+    return bool(Module(path).imports)
+
+
+def homebrew(path):
+    """Whether an .nro is a program of its own for the console (hekate's toolbox and the like, left in a mod's folder) and not a
+    plugin: it asks the game and the system for nothing, so it can do nothing in the game. One that cannot be read is not said so."""
+    try:
+        st = os.stat(path)
+        return not _imports(path, st.st_size, st.st_mtime_ns)
+    except Exception:
+        return False
+
+
 def turned_on(tree):
     """[(mod name, plugin file)]: the standard plugins, then the turned-on mods' in their order. A
-    mod's own copy of a standard plugin (or of one the runtime provides) is left out."""
+    mod's own copy of a standard plugin (or of one the runtime provides) is left out, and so is a homebrew program."""
     import mods
     t = mods.Tree(tree)
     state = t.load()
@@ -116,7 +132,8 @@ def turned_on(tree):
         for rel in mods.plugins(os.path.join(t.mods, name)):
             if os.path.basename(rel).lower() in NATIVE | have:
                 continue
-            out.append((name, os.path.join(t.mods, name, rel)))
+            if not homebrew(os.path.join(t.mods, name, rel)):
+                out.append((name, os.path.join(t.mods, name, rel)))
     return out
 
 
@@ -314,6 +331,8 @@ def c_stale(table):
     if not os.path.exists(table):
         return True
     import modcache
+    if modcache.cut_table(os.path.dirname(table)):
+        return True
     if not modcache.by_meaning():
         return os.path.getmtime(table) < made_by
     mark = os.path.join(os.path.dirname(table), "generator.txt")
@@ -1795,11 +1814,13 @@ def build(tree, jobs, log=print, again=True):
                 raise SystemExit(f"tools/mac/gen_mac.py build {mod} failed")
         log(f"linking the game once ({reason})")
         warn_old_compiler(log)   # (a standard plugin, ARCropolis, is compiled here)
-        for cmd in link_commands(tree, jobs):
-            log(" ".join(cmd))
-            rc = run_logged(cmd, log, later=PROBE)
-            if rc:
-                return rc
+        import build_lock
+        with build_lock.hold(tree, log):
+            for cmd in link_commands(tree, jobs):
+                log(" ".join(cmd))
+                rc = run_logged(cmd, log, later=PROBE)
+                if rc:
+                    return rc
     else:
         log("the mod plugins are translated; the game itself was left as it is")
     try:
@@ -1829,7 +1850,7 @@ NOT_BUILT = ("tools/modmanager/", "tools/weblauncher/", "tools/app_window.py", "
              "tools/hdr_queue.py", "tools/hdr_pin.json", "tools/https.py", "tools/online_files.py", "tools/discord_fetch.py",
              "tools/data_location.py", "tools/complete_save_masks.py", "tools/fighter_mod.py", "tools/fighter_skin.py",
              "tools/css_layout.py", "tools/shader_prewarm_list.py", "tools/shaderaot.c", "tools/trim.py",
-             "tools/patient.py", "tools/again.py",
+             "tools/patient.py", "tools/again.py", "tools/build_lock.py", "tools/free_copy.py", "tools/mod_code.py",
              "tools/release_version.txt")   # (0.6.5: read by the launchers and installers alone; every release changes it)
 # (0.6.2) Another system's build files are not part of this one's program: 0.6.1 changed tools/linux/ only (and runtime
 # sources under #ifdef __linux__), and every Windows game was rebuilt for it. runtime/*.c stay: they build everywhere.
@@ -1840,11 +1861,11 @@ OTHER_SYSTEMS = {"windows": ("tools/linux/", "tools/mac/", "runtime/linux/", "ru
 # Tools that do decide what the program is, and whose bytes named here (SHA-256, lines ending in \n) decide it as the release's before
 # did: an update to them is no reason to build the game again. Any later edit is one, until it is looked at and named here
 # (tests/test_same_program.py says when the list is behind). 0.6.5: how a step is begun again, the messages, what a check leaves.
-SAME_PROGRAM = {"tools/build_game.py": "8427910f79b032298f5fdee6fcaeb56ab4f56427944c313b6ad4ce1e8ca81246",
-                "tools/nca.py": "c4d97e8c153e126f6070f53afb39f0a7add4c0139e9b361f5c943a969f721019",   # (the game data's lists written in UTF-8)
+SAME_PROGRAM = {"tools/build_game.py": "a549de594e69d07738f5616c855d07c6ba39695c298326270f2e01b9c72e7f4e",
+                "tools/nca.py": "d73d8d2df35eea5ce3efa3f6727ef6ef84b904428633bf009b7bfba56d2dc1fc",   # (a damaged file's tables end in a message: a whole one is read as before)
                 "tools/plugin_eh.py": "50bb4753e62834f9e70ce7a7fd5cd6ab3a929a57eecc7348530c466b6de4f269",   # (a plugin that stopped the build: modcache.py SAME_C)
-                "tools/modcache.py": "2c0ef0ecdae6a755fe3ebe6b3077f06bd0fc0dc4a0079a90b6db2d8ff6396e93",
-                "tools/linux/install_linux.py": "3737e9af368b31fbadcdd8aef2194ed10a077f8ed4a52072cb6b1fafaad4108d"}
+                "tools/modcache.py": "0c5655b16c9ce0687161073688a12bd40b4b016c8054c4cb072de8c9eaadf064",
+                "tools/linux/install_linux.py": "a24c73f9afcdcefc542cc691bc667136408247b10e3223438a3412aa4382e532"}
 
 
 def _same_program(root=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))):

@@ -52,9 +52,18 @@ does below, and keeps the unzipped files in `<OpenSmash>\Tourney` (`Tourney Serv
 - **Update** (see Updating): the updater downloads the newest zip, installs it if it differs from the exe in place (or
   the launcher put its own back, e.g. after rebuilding HDR's plugins), and keeps the unzipped files in
   `<OpenSmash>\Tourney` (`Tourney Server.bat` for the organizer).
-- **OpenSmash version:** tourney v11 and later are built on OpenSmash 0.6.5 (v1-v10 on 0.6.3). Everyone in the room -
-  players, the organizer and the relay host - needs the same OpenSmash version (the room refuses other simulation
-  versions) and the same tourney version: update OpenSmash in its launcher first, then `Update Tourney.bat`.
+- **OpenSmash version:** tourney v17 and later are built on OpenSmash 0.6.7 and also run on 0.6.6 (0.6.5 is refused);
+  v11-v16 on 0.6.5, v1-v10 on 0.6.3. Everyone in the room - players, the organizer and the relay host - needs the same
+  OpenSmash version and the same tourney version (do not mix v16 and v17): update OpenSmash in its launcher first, let it
+  finish its build, close the game, then the Update Tourney shortcut (the launcher's update puts its own game file
+  back: no tourney update button then, and a room of 8). The game's own update of a newer tourney on an older OpenSmash
+  says so once ("needs a newer OpenSmash") and is not tried by itself again for that version. Stuck on 0.6.5: v16 with
+  `$env:TOURNEY_ZIP_URL='https://github.com/almoamenahmed/OpenSmash-Ultimate/releases/download/tourney-v16/OpenSmash-Tourney.zip'`
+  before the setup command.
+- **Mods (v17):** OpenSmash 0.6.6 stops an online match when the two games' gameplay mods differ (a plugin such as HDR's,
+  .prc / .lua files). In a Tourney that would put both players out of the bracket, so there it is a warning and the
+  match is played, as in a Battle Arena (`SSBU_TOURNEY_MODS=stop`: stopped). Different gameplay mods can still make the
+  two games go apart: everyone the same mods (HDR all or none).
 - **Players:** a relay room holds 24 (the host's game is one). The organizer's server takes up to 16 in one bracket
   (`SSBU_T201_PLAYERS=16`) and starts the smallest bracket of 8, 16 that holds who joined (`SSBU_T201_FIT=0`: always
   16); the made-up players are byes, one a match. The friend's relay needs v10 too for more than 8 in the room.

@@ -76,12 +76,13 @@ public sealed partial class MainWindow
     {
         string message=error.Message.Replace("\r","");
         string[] lines=message.Split('\n',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries);
+        // (first the error itself where it is known: the code is made of the first line)
         // ("Update step stopped (exit 1)." alone says nothing: the step's last error line with it)
         string said=lines.Skip(1).LastOrDefault(l=>System.Text.RegularExpressions.Regex.IsMatch(l,@"\b(error|failed|fatal|cannot|could not|denied|in use)\b",System.Text.RegularExpressions.RegexOptions.IgnoreCase))??"";
         var f=new SetupFailure
         {
             Kind=stage=="rebuild"?"build_error":SetupReport.KindFor("update",null,said),
-            Where="update: "+stage,Error=error is UpdateStepStopped{Silent:true} step?step.Why+"\nstopped at: "+step.At:SetupReport.Describe(error)+(said.Length>0?" — "+said:""),Root=p.Root,
+            Where="update: "+stage,Error=error is UpdateStepStopped{Silent:true} step?step.Why+"\nstopped at: "+step.At:(error is UpdateStepStopped{Cause.Length:>0} known?known.Cause+"\n":"")+SetupReport.Describe(error)+(said.Length>0?" — "+said:""),Root=p.Root,
             Output=message,Detail=error.ToString(),
             Logs=[p.PathIn("build","logs","source_update.log"),p.PathIn("build","logs","update_game_build.log"),p.PathIn("build","logs","python_setup.log")],
         };
@@ -142,7 +143,9 @@ static class LauncherCrash
         var b=ex is AggregateException a&&a.InnerExceptions.Count==1?a.InnerExceptions[0]:ex;
         return b is OperationCanceledException or HttpRequestException or SocketException or ObjectDisposedException
             // (E_ABORT: Browse mods' web view was still opening as a game started and closed it, Visuals/BehindGame.cs)
-            or System.Runtime.InteropServices.COMException{HResult:unchecked((int)0x80004004)};
+            or System.Runtime.InteropServices.COMException{HResult:unchecked((int)0x80004004)}
+            // (ERROR_INVALID_STATE: the window changed its size as that web view was ending. Nothing closes; 0.6.5 reported it as a crash, twice each time)
+            ||b is System.Runtime.InteropServices.COMException{HResult:unchecked((int)0x8007139F)}&&b.StackTrace?.Contains("Avalonia.Controls.Win.WebView2")==true;
     }
 
     public static void Install()

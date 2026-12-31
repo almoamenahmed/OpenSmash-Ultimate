@@ -17,13 +17,23 @@ public sealed partial class MainWindow
     // (tests: a stand-in, by the variables of OpenSmash.Core Releases.cs)
     static string GitHubBase(string variable,string real,string under="")=>(Environment.GetEnvironmentVariable(variable) is {Length:>0} other?other.TrimEnd('/'):real)+under+"/OpenSmash-Ultimate/OpenSmash-Ultimate";
     static string UpdateApi=>GitHubBase("OPENSMASH_GITHUB_API","https://api.github.com","/repos");
+    // (one lost request ended an update, q2368: one more try after a moment where no answer came at all or GitHub's own server failed;
+    // not at a no of GitHub's - 404, or 403 and 429, where the release's own file is asked)
     async Task<string> GitHubText(string path,string accept="application/vnd.github+json")
+    {
+        try{return await GitHubOnce(path,accept);}
+        catch(Exception error) when(error is IOException||error is HttpRequestException&&Internet.Passing(error)&&!Internet.NoWay(error)){await Task.Delay(1500);}   // (no connection at all is said at once)
+        return await GitHubOnce(path,accept);
+    }
+    async Task<string> GitHubOnce(string path,string accept)
     {
         using var request=new HttpRequestMessage(HttpMethod.Get,UpdateApi+path);
         request.Headers.UserAgent.ParseAdd("OpenSmash-Launcher/1.0");request.Headers.Accept.ParseAdd(accept);
         using var response=await Http.SendAsync(request);response.EnsureSuccessStatusCode();
         return await response.Content.ReadAsStringAsync();
     }
+    /// <summary>(Windows) tools/install_opensmash.ps1 of a commit</summary>
+    static Task<byte[]> InstallerOf(string commit)=>Http.GetByteArrayAsync(GitHubBase("OPENSMASH_GITHUB_RAW","https://raw.githubusercontent.com")+"/"+commit+"/tools/install_opensmash.ps1");
     async Task<JsonDocument> GitHub(string path)
     {
         var answer=JsonDocument.Parse(await GitHubText(path));
@@ -38,16 +48,20 @@ public sealed partial class MainWindow
     {
         if(error is UpdateStepStopped{FromOutside:true} ended)return OpenSmash.Launcher.UiLocale.Text("Another program ended the build, perhaps an antivirus. Try again.")
             +(ended.At.Length>0?"\n\n"+OpenSmash.Launcher.UiLocale.Format("It stopped here: {0}",ended.At.Length>160?ended.At[..160]:ended.At):"");
+        if(error is UpdateStepStopped{Cause.Length:>0} stopped)message+="\n"+stopped.Cause;   // (the last line is the setup's own closing words, which say "the message above")
         string[] lines=message.Replace("\r","").Split('\n',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries);
         if(lines.Length>0&&lines[0].EndsWith("(exit -1).",StringComparison.Ordinal))return OpenSmash.Launcher.UiLocale.Text("Another program ended the build, perhaps an antivirus. Try again.");
         if(OpenSmash.Core.Antivirus.Mentions(message))return OpenSmash.Launcher.UiLocale.Format(OpenSmash.Core.Antivirus.Advice,OpenSmash.Launcher.UiLocale.Text(OpenSmash.Core.Antivirus.File(lines)));
+        if(OpenSmash.Core.SmartAppControl.Mentions(message))return OpenSmash.Launcher.UiLocale.Format(OpenSmash.Core.SmartAppControl.FileAdvice,OpenSmash.Launcher.UiLocale.Text(OpenSmash.Core.SmartAppControl.File(lines)));
         if(lines.Length<3)return message;
         if(ClassicSurface.DriveFull(message))return PlainLine(message);
         string said=LastError(lines);if(said.Length==0)return lines[0]+"\n"+string.Join("\n",lines[^2..]);
         string plain=PlainLine(said);
         return plain!=said?plain:lines[0]+"\n"+said;
     }
-    internal static string LastError(string[] lines)=>lines.Skip(1).LastOrDefault(l=>Regex.IsMatch(l,@"\b(\w*error|failed|fatal|cannot|could not|denied|in use)\b",RegexOptions.IgnoreCase))??"";
+    // (not what Linux' loader says of Steam's overlay, "ERROR: ld.so: object ... from LD_PRELOAD cannot be preloaded ...: ignored.", once
+    // for every program an update starts: it changes nothing, and hid what had stopped the update)
+    internal static string LastError(string[] lines)=>lines.Skip(1).LastOrDefault(l=>!l.Contains("ld.so: object")&&Regex.IsMatch(l,@"\b(\w*error|failed|fatal|cannot|could not|denied|in use)\b",RegexOptions.IgnoreCase))??"";
     /// <summary>what the player reads of a check that failed; the log has the rest</summary>
     internal static string UpdateSays(Exception error)=>(error is InvalidOperationException?error.InnerException:error) switch
     {
@@ -307,7 +321,7 @@ public sealed partial class MainWindow
                 // sources go to that commit whether this copy is behind or ahead of it
                 if(_releaseCommit!=null)command=command with {Environment=new Dictionary<string,string>{["OPENSMASH_UPDATE_COMMIT"]=_releaseCommit}};
                 if(p.Platform==DesktopPlatform.Windows)
-                    await OldInstaller.Refresh(p,()=>Http.GetByteArrayAsync(GitHubBase("OPENSMASH_GITHUB_RAW","https://raw.githubusercontent.com")+"/"+(_releaseCommit??"main")+"/tools/install_opensmash.ps1"));
+                    await OldInstaller.Refresh(p,()=>InstallerOf(_releaseCommit??"main"));
                 if(_releaseCommit!=null&&OldInstaller.SourcesFirst(p,_releaseCommit) is {} first)await RunUpdateStep(first,"sources_first.log");   // (Linux)
                 await RunUpdateStep(command,"source_update.log");
                 ProjectLayout.Normalize(p.Root);

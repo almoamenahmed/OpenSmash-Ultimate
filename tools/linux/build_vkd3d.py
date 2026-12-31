@@ -14,12 +14,12 @@ import shutil
 import subprocess
 import sys
 
-from toolchain import CLANG, CFLAGS, HOST_LINUX, ISA, ISA_TOLD, KIT, LLVM, LLVM_AR, TOOLCHAIN, VKD3D_BUILD, VKD3D_SRC, compile_each
+from toolchain import CLANG, CFLAGS, HOST_LINUX, ISA, ISA_TOLD, KIT, LLVM, LLVM_AR, TOOLCHAIN, VKD3D_BUILD, VKD3D_LIBC, VKD3D_SRC, compile_each, libc
 import isa  # noqa: E402  (tools/, which toolchain puts on the path)
 import kit  # noqa: E402
 
 GEN = os.path.join(VKD3D_BUILD, "gen")
-SPIRV = (glob.glob(os.path.join(TOOLCHAIN, "src", "SPIRV-Headers-*", "include")) or [""])[0]
+SPIRV = (glob.glob(os.path.join(glob.escape(TOOLCHAIN), "src", "SPIRV-Headers-*", "include")) or [""])[0]
 
 CONFIG = """#define HAVE_ATOMIC_EXCHANGE_N 1
 #define HAVE_BUILTIN_ADD_OVERFLOW 1
@@ -66,7 +66,7 @@ CONFIG_WINDOWS = CONFIG + """#define HAVE__STRTOF_L 1
 
 
 def sources():
-    shader = sorted(glob.glob(os.path.join(VKD3D_SRC, "libs", "vkd3d-shader", "*.c")))
+    shader = sorted(glob.glob(os.path.join(glob.escape(VKD3D_SRC), "libs", "vkd3d-shader", "*.c")))
     common = [os.path.join(VKD3D_SRC, "libs", "vkd3d-common", n) for n in ("debug.c", "error.c", "memory.c", "utf8.c")]
     return shader, common
 
@@ -128,11 +128,14 @@ def build(target):
     if failures:
         return False
     lib = os.path.join(out, "libvkd3d-shader.a" if target == "linux" else "vkd3d-shader.lib")
-    if os.path.exists(lib):
-        os.remove(lib)
+    for old in (lib, os.path.join(out, VKD3D_LIBC)):   # (the record stands for the library beside it)
+        if os.path.exists(old):
+            os.remove(old)
     subprocess.run([LLVM_AR, "rcs", lib, *objs], check=True)
-    if target == "linux":   # (what it was compiled for: build_game.py builds it again for another instruction set)
+    if target == "linux":   # (what it was compiled for: build_game.py builds it again for another instruction set, or with another C library's headers)
         isa.record(out, ISA, ISA_TOLD)
+        with open(os.path.join(out, VKD3D_LIBC), "w", encoding="utf-8", newline="\n") as f:
+            f.write(libc() + "\n")
     print(f"{target}: {lib} ({os.path.getsize(lib) / 1048576:.1f} MB)" + (f", for {ISA}" if target == "linux" else ""))
     return True
 

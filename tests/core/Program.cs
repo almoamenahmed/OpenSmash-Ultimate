@@ -414,6 +414,22 @@ static class Program
             Check(Directory.GetFiles(root).All(f => !Path.GetFileName(f).StartsWith(".opensmash-write-test")), "writable: the test file removed");
             if (OperatingSystem.IsWindows())
             {
+                // C:\ as Windows has it: folders can be made in it, files cannot
+                string Dir(string name, string denied)
+                {
+                    string at = Path.Combine(root, name); Directory.CreateDirectory(at);
+                    using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("icacls", "\"" + at + "\" /deny *S-1-1-0:(" + denied + ")") { UseShellExecute = false, RedirectStandardOutput = true });
+                    p.StandardOutput.ReadToEnd(); p.WaitForExit(); return at;
+                }
+                string drive = Dir("drive", "WD"), closed = Path.GetDirectoryName(Dir(Path.Combine("closed", "OpenSmash"), "WD")), open = Path.Combine(root, "open"), full = Path.Combine(root, "full");
+                bool files = true; try { File.WriteAllText(Path.Combine(drive, "x"), "x"); } catch (UnauthorizedAccessException) { files = false; }
+                Check(!files && InstallFiles.CannotWrite(Path.Combine(drive, "OpenSmash")) == null && !Directory.EnumerateFileSystemEntries(drive).Any(), "writable: a new folder where only folders can be made, nothing left behind");
+                Check(InstallFiles.CannotWrite(drive) != null && InstallFiles.CannotWrite(Path.Combine(closed, "OpenSmash")) != null, "writable: refused where files cannot be made");
+                long? Free(string at) => at == full ? 1 : 100_000_000_000;
+                Check(InstallFiles.OtherPlace(closed, 12, Free, new[] { closed, "", full, open }) == open, "another place: the first that can be written to and has room");
+                Check(InstallFiles.OtherPlace(closed, 12, Free, new[] { closed, full }) == full && InstallFiles.OtherPlace(closed, 12, Free, new[] { closed }) == null, "another place: without room better than none, and none");
+                Directory.CreateDirectory(Path.Combine(open, "OpenSmash")); File.WriteAllText(Path.Combine(open, "OpenSmash", "mine.txt"), "x");
+                Check(InstallFiles.OtherPlace(closed, 12, Free, new[] { open }) == null, "another place: not one with other files in it");
                 string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
                 Check(InstallFiles.Protected(Path.Combine(pf, "OpenSmash")) && !InstallFiles.Protected(root), "writable: Program Files is protected");
                 string said = InstallFiles.CannotWrite(Path.Combine(pf, "OpenSmash-test-" + Guid.NewGuid().ToString("N")));
@@ -1402,6 +1418,10 @@ static class Program
               (bool)pp["crashed"] == false && !pp.ContainsKey("path") && !pp.ContainsKey("name") && ((Dictionary<string, long>)pp["hist"])[">=100"] == 2, "performance summary payload");
         Check(!System.Text.Json.JsonSerializer.Serialize(pp).Contains("someone"), "performance summary: unknown fields dropped");
         Check(PerfReport.Payload(perf.Replace("\"session_s\":300", "\"session_s\":20"), null, null, "0.5.0", "abc") == null, "performance summary: short sessions are not sent");
+        Check(!pp.ContainsKey("settings"), "performance summary: no online match, no word of mods");
+        var pm = PerfReport.Payload(perf.Insert(1, "\"mods_online\":{\"same\":3,\"different\":1,\"near\":0,\"someone\":7},\"desync_mods\":3,"), null, null, "0.6.6", "abc");
+        Check(System.Text.Json.JsonSerializer.Serialize(pm["settings"]) == "{\"mods_online\":{\"same\":3,\"different\":1},\"desync_mods\":\"different\"}", "performance summary: the matches by the two games' mods, counts and its own words alone");
+        Check(!PerfReport.Payload(perf.Insert(1, "\"mods_online\":\"x\",\"desync_mods\":9,"), null, null, "0.6.6", "abc").ContainsKey("settings"), "performance summary: nonsense about mods dropped");
         Check(PerfReport.Payload("not json", null, null, "0.5.0", "abc") == null, "performance summary: not a summary");
         // the card is the one the game drew with, not the first of the PC's list (a processor's own graphics beside a card: a tester's rows, 23/12)
         var two = new Dictionary<string, object> { ["gpus"] = "AMD Radeon(TM) Graphics; NVIDIA GeForce RTX 3060 Ti", ["gpu_from"] = "list" };
@@ -1462,11 +1482,14 @@ static class Program
         // (the installer's own figures, tests/test_installer.py Get-SetupNeedGb: the window and the setup ask for the same)
         Check(DiskSpace.SetupNeedGb(true, false) == 8 && DiskSpace.SetupNeedGb(true, true) == 11 && DiskSpace.SetupNeedGb(false, false) == 11
               && DiskSpace.SetupNeedGb(false, true) == 18 && DiskSpace.CopyNeedGb == 45, "save disk space: the free space a setup asks for");
+        Check(DiskSpace.SlowFormat("exFAT") == "exFAT" && DiskSpace.SlowFormat("FAT32") == "FAT32" && DiskSpace.SlowFormat("NTFS") == "" && DiskSpace.SlowFormat("ReFS") == "" && DiskSpace.SlowForMany(@"\\nowhere\x") == "",
+              "a drive that is slow with the shaders' many files: exFAT and FAT32");
         Check(!DiskSpace.Compresses(@"\\nowhere\x"), "save disk space: a drive that cannot be asked counts as one that does not compress");
         Directory.CreateDirectory(Path.Combine(droot, "build", "occ"));
         File.WriteAllText(Path.Combine(droot, "build", "occ", "blocked.txt"), "x");
         Check(DiskSpace.SlowCompiler(droot), "save disk space: our compiler blocked at the last build: the space for the slower one");
         OwnCopyChecks.Run(droot, Check);   // (OwnCopyChecks.cs)
+        CopyCleanupChecks.Run(droot, Check);   // (CopyCleanupChecks.cs)
         DownloadChecks.Run("a release file", async (url, c) =>
         {
             byte[] b = null;
@@ -1699,6 +1722,43 @@ static class Program
                 File.WriteAllText(baseCfg, baseBefore);
                 File.WriteAllText(crypt, before); File.WriteAllText(cfgFile, cfgBefore);
             }
+            // (the install's folder moved, its game read from the plain copy of an .nsz in dump/nsz: found there without asking; a player's never)
+            {
+                string crypt = Path.Combine(mods, "romfs.crypt"), nszDir = Path.Combine(inst, "dump", "nsz"), away = Path.Combine(groot, "before the move", "dump", "nsz", "Game.nsp"), here = Path.Combine(nszDir, "Game.nsp");
+                var files = new[] { crypt, Path.Combine(mods, "romfs_base.cfg"), Path.Combine(mods, "romfs.cfg"), Path.Combine(inst, "dump", "build_folders.txt") }.ToDictionary(f => f, File.ReadAllText);
+                void Name(string file) { foreach (var f in files) File.WriteAllText(f.Key, f.Value.Replace(to, file)); }
+                Directory.CreateDirectory(nszDir);
+                Name(away);
+                Check(GameSource.FollowFolder(inst).Count == 0 && GameSource.Missing(inst).SequenceEqual(new[] { away }), "game source: the plain copy did not come along: asked for");
+                File.WriteAllBytes(here, junk);
+                Check(GameSource.FollowFolder(inst).Count == 0 && GameSource.Missing(inst).Count == 1, "game source: a plain copy with other data is not taken");
+                File.WriteAllBytes(here, data);
+                Check(GameSource.FollowFolder(inst).SequenceEqual(new[] { here }) && GameSource.Missing(inst).Count == 0 && File.ReadAllLines(Path.Combine(mods, "romfs.cfg"))[2] == here
+                      && File.ReadAllLines(Path.Combine(mods, "romfs_base.cfg"))[0] == here && File.ReadAllText(crypt).Contains(here + "\t") && !File.ReadAllText(crypt).Contains(away),
+                      "game source: the folder moved: the plain copy of an .nsz is found in it, every line pointed at it");
+                Check(GameSource.FollowFolder(inst).Count == 0 && GameSource.Fits(inst, here, here).Contains("one of the install's own"), "game source: once; and the player still cannot pick a file of ours");
+                Check(DiskSpace.Facts(inst).Contains("game file nsz,"), "storage facts: our plain copy is an .nsz's: " + DiskSpace.Facts(inst));
+                string players = Path.Combine(groot, "nsz", "Game.nsp");
+                Name(players);
+                Check(GameSource.FollowFolder(inst).Count == 0 && GameSource.Missing(inst).SequenceEqual(new[] { players }), "game source: a player's own file is asked for, whatever its folder is called");
+                foreach (var f in files) File.WriteAllText(f.Key, f.Value);
+                Directory.Delete(nszDir, true);
+                DiskSpace.SetSaving(inst, false);
+                Check(DiskSpace.Facts(inst) == "save_disk off, game file " + Path.GetExtension(to)[1..].ToLowerInvariant() + ", 14 GB copy no", "storage facts: " + DiskSpace.Facts(inst));
+                // (read from our decrypted copy: the biggest game file of the player's folder)
+                string copyFile = Path.Combine(mods, "base-01006a800016e000.nca");
+                File.WriteAllText(copyFile, "x");
+                foreach (string cfg in new[] { "romfs_base.cfg", "romfs.cfg" }) { string f = Path.Combine(mods, cfg); File.WriteAllText(f, File.ReadAllText(f).Replace(to, copyFile)); }
+                string kinds = Path.Combine(groot, "kinds"); Directory.CreateDirectory(kinds);
+                File.WriteAllText(Path.Combine(kinds, "u.nsp"), "x"); File.WriteAllText(Path.Combine(kinds, "Secret Name.NSZ"), "xxx"); File.WriteAllText(Path.Combine(kinds, "movie.mkv"), "xxxxxx");
+                File.WriteAllText(Path.Combine(inst, "dump", "build_folders.txt"), "game=" + kinds + "\n");
+                DiskSpace.SetSaving(inst, true);
+                Check(DiskSpace.Facts(inst) == "save_disk on, game file nsz, 14 GB copy yes", "storage facts: with the copy: " + DiskSpace.Facts(inst));
+                Directory.Delete(kinds, true);
+                Check(DiskSpace.Facts(inst) == "save_disk on, game file not known, 14 GB copy yes" && DiskSpace.Facts(Path.Combine(groot, "none")).EndsWith("game file not known, 14 GB copy no"), "storage facts: nothing to look at");
+                File.Delete(copyFile); File.Delete(Path.Combine(inst, "config", DiskSpace.SettingFile));
+                foreach (var f in files) File.WriteAllText(f.Key, f.Value);
+            }
             // (the set-up run again from another file: the file of before keeps its line in romfs.crypt, nothing reads it)
             File.AppendAllText(Path.Combine(mods, "romfs.crypt"), xci + "\t" + nca + "\t8192\t" + nca + "\t" + new string('0', 32) + "\t" + new string('0', 16) + "\n");
             Check(GameSource.Sources(inst).SequenceEqual(new[] { to }) && GameSource.Missing(inst).Count == 0, "game source: a file only an earlier set-up read is not asked for");
@@ -1828,6 +1888,25 @@ static class Program
             string smallLog = Path.Combine(logDir, "small.log");
             File.WriteAllText(smallLog, "[gpu] x\nshort\n");
             Check(CrashReport.LogPart(smallLog, 256 * 1024) == "[gpu] x\nshort\n", "crash log: a short one sent whole");
+            // a desync's own record, in the middle of a long log: sent first, within the same limit, in every kind of log sent
+            foreach (string eol in new[] { "\n", "\r\n" })
+            {
+                string[] record = { "[desync] fight 2: the first difference at fight frame 811 (made up)", "20:01:02.345 [desync] mods: DIFFERENT; made up é" };
+                string filler = string.Concat(Enumerable.Range(0, 30000).Select(i => "[frame] line " + i + " of a long session, no [desync] here" + eol));
+                string log = Path.Combine(logDir, "desync.log");
+                File.WriteAllText(log, "[boot] first" + eol + filler + string.Concat(record.Select(l => l + eol)) + filler + "[end] last" + eol);
+                string want = "=== the first fights out of sync (from the whole log) ===\n" + string.Join("\n", record) + "\n=== the log ===\n";
+                Check(CrashReport.DesyncPart(log) == want, "desync record: its lines alone, with or without a time before them");
+                foreach (int limit in new[] { 64 * 1024, 256 * 1024, 0 })
+                {
+                    string got = CrashReport.LogPart(log, limit);
+                    int most = limit > 0 ? limit : CrashReport.MaxLog;
+                    Check(got.StartsWith(want) && got.EndsWith("[end] last" + eol) && Encoding.UTF8.GetByteCount(got) <= most && Encoding.UTF8.GetByteCount(got) > most - 200, "desync record: first in a cut log, the limit kept (" + limit + ")");
+                }
+                File.WriteAllText(log, string.Concat(Enumerable.Range(0, 500).Select(i => "[desync] made-up line " + i.ToString("0000") + eol)));
+                string many = CrashReport.DesyncPart(log);
+                Check(many.Contains("line 0000\n") && !many.Contains("line 0499") && Encoding.UTF8.GetByteCount(many) <= CrashReport.MaxDesync + 100, "desync record: too many lines, the first ones");
+            }
         }
         finally { try { Directory.Delete(logDir, true); } catch { } }
 

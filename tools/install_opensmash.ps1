@@ -1299,7 +1299,14 @@ function Update-FromZip {
     $lockFile = Join-Path $Root 'deps\update.lock'
     New-Item -ItemType Directory -Path (Split-Path -Parent $lockFile) -Force | Out-Null
     $lock = Open-UpdateLock $lockFile
-    try { return (Update-FromZipLocked $Old $New $NewDate) }
+    try {
+        if ($Script:UpdateWaited -and (Get-LocalCommit) -eq $New -and -not (Get-MissingSourceFiles $Root)) {
+            Write-Info "at the release already ($($New.Substring(0, 7))): the other update brought it"
+            Write-Host "__OPENSMASH_SOURCE__ $New"
+            return $false
+        }
+        return (Update-FromZipLocked $Old $New $NewDate)
+    }
     finally { if ($lock) { $lock.Dispose() }; Remove-Item -LiteralPath $lockFile -Force -ErrorAction SilentlyContinue }
 }
 
@@ -1332,8 +1339,10 @@ function Open-UpdateLock {
        (0.6.2, U7: "update.lock is held" stopped every update of 3 PCs) A lock that cannot be opened is tried again for
        $WaitSeconds (an antivirus reading it); one that is read-only or an administrator's is made again; one that stays
        held while no update runs - the id in it is gone, or no install_opensmash.ps1 runs - is not waited for: a warning,
-       and the update goes on without it ($null). A live update holding it stops this one, as before. #>
-    param([string]$LockFile, [int]$WaitSeconds = 10)
+       and the update goes on without it ($null). (0.6.6) A live update holding it - the launcher was closed during a slow
+       download and opened again - is waited for, $HolderMinutes at most; after that it stops this one, as before. #>
+    param([string]$LockFile, [int]$WaitSeconds = 10, [double]$HolderMinutes = 30)
+    $Script:UpdateWaited = $false
     $deadline = (Get-Date).AddSeconds($WaitSeconds)
     $why = ''
     for ($try = 1; ; $try++) {
@@ -1359,6 +1368,18 @@ function Open-UpdateLock {
     }
     $holder = Get-UpdateLockHolder $LockFile
     if ($null -ne $holder) {
+        $until = (Get-Date).AddMinutes($HolderMinutes); $said = $null
+        while ((Get-Date) -lt $until) {
+            if (-not $said -or ((Get-Date) - $said).TotalSeconds -ge 120) {
+                $said = Get-Date
+                Write-Info 'another update of this folder is still running: waiting until it has ended. If no update is running, restart the PC, then open OpenSmash again.'
+            }
+            Start-Sleep -Milliseconds 500
+            try { [IO.File]::Open($LockFile, 'OpenOrCreate', 'ReadWrite', 'Read').Dispose() } catch { continue }
+            $lock = Open-UpdateLock $LockFile $WaitSeconds ($until - (Get-Date)).TotalMinutes
+            $Script:UpdateWaited = $true
+            return $lock
+        }
         $who = if ($holder -gt 0) { " by process $holder" } else { '' }
         throw "Another OpenSmash update is running in this folder (deps\update.lock is held$who). Wait for it to finish, then run this again. If none is running, restart Windows and try again."
     }
@@ -1392,6 +1413,27 @@ function Get-UpdateWorkFolder {
     }
     New-Item -ItemType Directory -Path $work -Force | Out-Null
     return $work
+}
+
+function Wait-OtherBuild {
+    <# A build of this folder that is still running (one whose launcher was closed, most often) has build\building.lock open
+       (tools\build_lock.py): waited for, and said. No file, or one nobody has open: at once. SSBU_BUILD_LOCK=0: not. #>
+    param([int]$SayEvery = 120)
+    $lock = Join-Path $Root 'build\building.lock'
+    if ($env:SSBU_BUILD_LOCK -eq '0') { return }
+    $said = $null
+    while (Test-Path -LiteralPath $lock -PathType Leaf) {
+        try { [IO.File]::Open($lock, 'Open', 'ReadWrite', 'None').Dispose(); return }
+        catch {   # (anything but "another process has it": no reason to stop an update)
+            $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }
+            if ($e -isnot [IO.IOException] -or ($e.HResult -band 0xFFFF) -notin @(32, 33)) { return }
+        }
+        if (-not $said -or ((Get-Date) - $said).TotalSeconds -ge $SayEvery) {
+            $said = Get-Date
+            Write-Info 'another build of this folder is still running: waiting until it has ended. If nothing is being built, restart the PC, then open OpenSmash again.'
+        }
+        Start-Sleep -Milliseconds 500
+    }
 }
 
 function Update-FromZipLocked {
@@ -1441,6 +1483,7 @@ function Update-FromZipLocked {
     $was = Invoke-Http "https://raw.githubusercontent.com/$RepoOwner/$RepoName/$Old/online_server.txt"
     if ($was.Code -eq 200) { $oldLobby = [string]$was.Body }
 
+    Wait-OtherBuild   # (its programs would go on with half of the new sources)
     $changed = 0
     $now = Get-Date
     foreach ($rel in $newFiles) {
@@ -1668,7 +1711,7 @@ function Step-CheckPc {
 # ---- step 3: Python -----------------------------------------------------------------------------------
 # (0.6.4-rc.2, three tries on one PC: "cannot import name 'ZipFile' from 'zipfile'": a Python on the PC with files missing answered
 # with its version, deps\venv was made from it, and every retry kept that one.) So a Python is asked for what pip and the tools use.
-$PythonCheck = 'from zipfile import ZipFile; from concurrent.futures import ThreadPoolExecutor; import ssl, ctypes, hashlib, json, subprocess, tempfile, urllib.request, email.message, importlib.metadata; hashlib.sha256()'
+$PythonCheck = 'import sys; sys.maxsize > 2**32 or sys.exit(''a 32-bit Python: the build needs a 64-bit one''); from zipfile import ZipFile; from concurrent.futures import ThreadPoolExecutor; import ssl, ctypes, hashlib, json, subprocess, tempfile, urllib.request, email.message, importlib.metadata; hashlib.sha256()'
 
 function Clear-PythonVariables {
     <# The PC's variables that make a Python take its modules from elsewhere or start differently, for this run and the programs it
@@ -1715,7 +1758,7 @@ function Find-OwnPython {
         if ($v) { $fault = Get-PythonFault @($venvPy) }
         if ($v -and -not $fault) { return @{ Command = @($venvPy); Version = $v } }
         if ($DryRun) { Write-Would 'remove deps\venv, which does not run any more, and make it again'; return $null }
-        if ($fault) { Write-Warn "deps\venv is damaged ($fault): making it again" }
+        if ($fault) { Write-Warn "deps\venv cannot be used ($fault): making it again" }
         else { Write-Warn 'deps\venv does not run any more (the Python it was made from was removed?): making it again' }
         Remove-Item -LiteralPath (Join-Path $Root 'deps\venv') -Recurse -Force
     }
@@ -1746,7 +1789,7 @@ function Find-VenvBase {
         $ErrorActionPreference = $old
         if (-not (Test-VenvBase $v $exe)) { continue }
         $fault = Get-PythonFault $c 'import venv, ensurepip'
-        if ($fault) { Write-Info "Python $v ($exe) on this PC is damaged or incomplete ($fault): not used, and left as it is"; continue }
+        if ($fault) { Write-Info "Python $v ($exe) on this PC cannot be used ($fault): passed over, and left as it is"; continue }
         return @{ Command = $c; Version = $v; Exe = $exe }
     }
     return $null
@@ -1775,6 +1818,7 @@ function Get-PackagesAdvice {
 }
 
 $PackagesMissing = 'The packages are still missing after pip install.'
+$PipFailed = 'get-pip.py failed (see above).'
 
 $Py7zr = 'py7zr==1.1.4'   # (pinned: update after checking a newer one)
 
@@ -1823,7 +1867,7 @@ function Add-PythonPackages {
         if ($DryRun) { Write-Would 'add pip with get-pip.py' } else {
             $getpip = Join-Path $Root 'deps\get-pip.py'
             Invoke-Download $GetPipUrl $getpip 'get-pip.py (adds pip)'
-            if ((Invoke-Python @($getpip, '--no-warn-script-location')) -ne 0) { throw 'get-pip.py failed (see above).' }
+            if ((Invoke-Python @($getpip, '--no-warn-script-location')) -ne 0) { throw $PipFailed }
             Remove-Item -LiteralPath $getpip -Force
         }
     }
@@ -1882,9 +1926,10 @@ function Step-Python {
         # (a venv of the PC's Python: our own instead of it. Our own from an earlier run whose packages are there for pip but do not
         # load - files an antivirus took -: every Resume stopped here again, so it is set up again, once. Else trying again changes
         # nothing. No network fails the same way here, and Install-OwnPython then says so, before it removes anything)
+        # (0.6.7: or files of it are gone, so that even pip does not start: No module named 'select'.)
         $missing = $_.Exception.Message -eq $PackagesMissing
         $fromVenv = $Script:Python[0] -eq (Join-Path $venv 'Scripts\python.exe')
-        $stuck = $missing -and -not $new -and $Script:Python[0] -eq (Join-Path $Root 'deps\python\python.exe')
+        $stuck = ($missing -or $_.Exception.Message -eq $PipFailed) -and -not $new -and $Script:Python[0] -eq (Join-Path $Root 'deps\python\python.exe')
         if ($DryRun) { throw }
         if (-not $fromVenv -and -not $stuck) { if ($missing) { throw (Get-PackagesAdvice) }; throw }
         if ($stuck) { Write-Warn "$($_.Exception.Message) Setting up deps\python again, once." }
@@ -2571,6 +2616,7 @@ function Invoke-PluginBuild {
     $sky = @((Join-Path $Root 'tools\skyline.py'), 'build')
     if ($Jobs) { $sky += @('--jobs', "$Jobs") }
     $code = Invoke-Python $sky
+    if ($code -eq 46) { throw $SmartAppControlAdvice }   # (POLICY: Windows' application control)
     if ($code -eq 44) { throw $AntivirusAdvice }   # (tools\again.py VIRUS: the game was built, but it is not allowed to start)
     if ($code -ne 0) { Write-Warn 'building the plugins in stopped (see above); the game itself is built' }
 }
@@ -2610,15 +2656,15 @@ function Step-Build {
     $release = $releaseTag -match '^v\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$'
     # (test/os-opt) a test build (tools\test_build.txt): its runtime is the one compiled here from these sources -
     # never a release's prebuilt one (tools/runtime_fetch.py refuses too)
-    $testBuild = Test-Path (Join-Path $Root 'tools\test_build.txt')
+    $testBuild = Test-Path -LiteralPath (Join-Path $Root 'tools\test_build.txt')
     if ($testBuild) { $env:SSBU_PREBUILT_RUNTIME = '0' }
     if ($BuildAfterUpdate) { $build += '--no-input' }   # (the launcher's: nobody to answer a folder question there)
     if ($DryRun) { Write-Would ('run: ' + ($Script:Python -join ' ') + ' ' + ($build -join ' ')); return $false }
     # (an update of the mod manager or other tools only: the game is as it was, no build - its own check. The
     # build is the program and its game library: a program without the library - a build whose library link failed -
     # does not start, so that is a build to run again, not one to skip)
-    if (-not $Rebuild -and -not $SkipBuild -and (Test-Path (Join-Path $Root 'build\ssbu.exe')) -and
-        (Test-Path (Join-Path $Root 'build\ssbu_game.dll')) -and
+    if (-not $Rebuild -and -not $SkipBuild -and (Test-Path -LiteralPath (Join-Path $Root 'build\ssbu.exe')) -and
+        (Test-Path -LiteralPath (Join-Path $Root 'build\ssbu_game.dll')) -and
         (Invoke-Python @((Join-Path $Root 'tools\skyline.py'), 'uptodate')) -eq 0) {
         Write-Info 'nothing that goes into the game changed: no build'
         # (the launcher or the PC was closed between the game's link and the end of the plugins' check: made now)
@@ -2648,7 +2694,9 @@ function Step-Build {
     }
     if ($SkipBuild) { Write-Info 'the program, fonts, data, DLC and fighters; not the build itself (-SkipBuild)' }
     else { Write-Info 'the program, fonts, data, DLC and fighters, then the build and the shaders: about 10 minutes on a PC with 6 cores, longer on a slower one' }
-    if ($Script:CompilerLater -or ($BuildAfterUpdate -and $AcceptLicense)) { $build += '--accept-license' }   # (the second: LauncherForm.cs asked)
+    # (the second: the launcher asked. The third: they were accepted when the compiler was set up here, as Repair-CompilerForUpdate goes by;
+    # 0.6.5 asked again after a compiler folder left half deleted, and a no then stopped every update)
+    if ($Script:CompilerLater -or ($BuildAfterUpdate -and ($AcceptLicense -or (Get-CompilerRepairEvidence $Root)))) { $build += '--accept-license' }
     # (before the build, not after: the game is current from its link on, and build_game.py goes on for some time after that)
     if (-not $SkipBuild) { $null = New-Item -ItemType File -Path $checkOpen -Force -ErrorAction SilentlyContinue }   # (tools\skyline.py build takes it away at its end)
     $code = Invoke-Python $build
@@ -2660,7 +2708,7 @@ function Step-Build {
     }
     if ($code -ne 0) { throw 'The build stopped (the message above says why). Fix that, then run OpenSmash.exe again: it carries on where it stopped.' }
     if ($SkipBuild) { return $false }
-    if ($release -and -not $testBuild -and (Test-Path (Join-Path $Root 'build\ssbu_game.dll'))) {
+    if ($release -and -not $testBuild -and (Test-Path -LiteralPath (Join-Path $Root 'build\ssbu_game.dll'))) {
         if ((Invoke-Python @((Join-Path $Root 'tools\runtime_fetch.py'), $releaseTag)) -ne 0) {
             Write-Warn "the prebuilt runtime of $releaseTag could not be put in place (see above): the runtime built here stays"
         }
@@ -2951,6 +2999,8 @@ function Step-Shaders {
     if ($DryRun -or -not $Built) { Write-Would 'prepare the shaders in this window'; return }
     $compact = Start-Compact
     # (high: every core at normal priority. Nobody is asked: the game waits for them)
+    # (a game that is open is waited for, ten minutes: then the launcher goes on. Without a word and without an end it stood here for 115, 0.6.5)
+    if (-not $env:SSBU_SHADER_GAME_WAIT) { $env:SSBU_SHADER_GAME_WAIT = '600' }
     $py = @((Join-Path $Root 'tools\shader_aot.py'), '--priority', 'high')
     if ((Invoke-Python $py) -ne 0) {
         Write-Warn 'the shaders are not all made (see above). What is made is kept; OpenSmash.exe goes on with them, or says what is wrong.'
@@ -2962,7 +3012,7 @@ function Step-Shaders {
 
 function Main {
     $log = Join-Path $Root 'install.log'
-    try { Start-Transcript -Path $log -Append | Out-Null } catch { }
+    try { Start-Transcript -LiteralPath $log -Append | Out-Null } catch { }
     try {
         Write-Host 'OpenSmash setup' -ForegroundColor Cyan
         Write-Host "  $Root"

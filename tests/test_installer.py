@@ -271,7 +271,8 @@ class InstallerDecisionTests(unittest.TestCase):
                       "Invoke-UpdateGameBuild; $global:steps -join ','")
         self.assertIn('pc,python,compiler,sdl,codecs,answers,build:D:\\Game', out)
 
-        out = ps_text("$global:steps = [Collections.Generic.List[string]]::new(); "
+        # (a folder with a compiler set up in deps would try to repair it: not what this checks)
+        out = ps_text("$env:SSBU_UPDATE_COMPILER_REPAIR = '0'; $global:steps = [Collections.Generic.List[string]]::new(); "
                       "function Step-CheckPc { $global:steps.Add('pc') }; "
                       "function Step-Python { $global:steps.Add('python') }; "
                       "function Test-Compiler { $global:steps.Add('compiler'); @{ Ok = $false; Output = 'missing clang' } }; "
@@ -489,8 +490,16 @@ class InstallerDecisionTests(unittest.TestCase):
             # held, with the id of a live process (this test's own) in it: stops
             lock.write_text(f'{os.getpid()} 2026-12-15T10:00:00Z\n')
             out = ps_text(f"$h = [IO.File]::Open('{lock}', 'Open', 'ReadWrite', 'Read'); "
-                          f"try {{ $l = Open-UpdateLock '{lock}' 1; 'OPEN' }} catch {{ 'STOPPED ' + $_.Exception.Message }} finally {{ $h.Dispose() }}")
+                          f"try {{ $l = Open-UpdateLock '{lock}' 1 0; 'OPEN' }} catch {{ 'STOPPED ' + $_.Exception.Message }} finally {{ $h.Dispose() }}")
             self.assertIn(f'STOPPED Another OpenSmash update is running in this folder (deps\\update.lock is held by process {os.getpid()})', out)
+            # (0.6.6) and one that ends meanwhile is waited for: its lock is this one's then
+            out = ps_text("function Write-Info { param($m) Write-Host \"INFO $m\" }; "
+                          f"$j = Start-Job {{ $h = [IO.File]::Open('{lock}', 'Open', 'ReadWrite', 'Read'); 'held'; Start-Sleep -Seconds 4; $h.Dispose() }}; "
+                          "while (-not (Receive-Job $j -Keep)) { Start-Sleep -Milliseconds 100 }; "
+                          f"$l = Open-UpdateLock '{lock}' 1 1; if ($l) {{ \"OPEN $Script:UpdateWaited\"; $l.Dispose() }}; Remove-Job $j -Force")
+            self.assertEqual(out.count('INFO another update of this folder is still running: waiting until it has ended.'), 1)
+            self.assertIn('OPEN True', out)
+            lock.write_text(f'{os.getpid()} 2026-12-15T10:00:00Z\n')
             # the id of a process that is gone: not waited for
             lock.write_text('999999 2026-12-15T10:00:00Z\n')
             out = ps_text("function Write-Warn { param($m) Write-Host \"WARN $m\" }; "
@@ -1450,6 +1459,12 @@ class InstallerDecisionTests(unittest.TestCase):
             out = ps_text(mocks + "$global:bad = 0; " + both)
             self.assertIn('NOW: 0', out)
             self.assertIn('BUILDS: 1', out)
+            # an update asks no second time where the compiler was set up before (0.6.5: a no stopped every update)
+            again = mocks + "$global:bad = 0; $AcceptLicense = $false; $BuildAfterUpdate = $true; " + both.replace('Step-Compiler; ', '')
+            self.assertIn('BUILDS: 0', ps_text(again))
+            Path(tmp, 'deps', 'msvc').mkdir(parents=True)
+            self.assertIn('BUILDS: 1', ps_text(again))
+            shutil.rmtree(Path(tmp, 'deps'))
             # (what the log says: no error where nothing is wrong; another reason is named)
             self.assertNotIn('ERROR', out)
             self.assertIn('the one on this PC cannot be used: no compiler that works', out)
@@ -1574,6 +1589,13 @@ class InstallerDecisionTests(unittest.TestCase):
         self.assertIn('no_such_module', got['more'])
         self.assertEqual((got['runs'], got['ok'], got['kept'], got['path']), (True, None, 'utf-8', None))
 
+    def test_a_32_bit_python_is_passed_over(self):
+        # (0.6.5: deps\\venv was made from one, and the compiler's download could not be unpacked in it)
+        check = re.search(r"^\$PythonCheck = '(.*)'$", (ROOT / 'tools' / 'install_opensmash.ps1').read_text(encoding='utf-8-sig'), re.M)[1].replace("''", "'")
+        for start, fault in (('', None), ('import sys; sys.maxsize = 2**31 - 1; ', 'a 32-bit Python: the build needs a 64-bit one')):
+            r = subprocess.run([sys.executable, '-c', start + check], capture_output=True, text=True)
+            self.assertEqual((r.returncode == 0, r.stderr.strip() or None), (fault is None, fault))
+
     PYTHON_MOCKS = ("$DryRun = $false; $global:said = @(); function Write-Step { }; function Write-Info { }; "
                     "function Write-Warn { param($t) $global:said += $t }; "
                     "function Get-PythonOutput { @{ Code = 0; Output = '' } }; ")
@@ -1618,6 +1640,23 @@ class InstallerDecisionTests(unittest.TestCase):
                 self.assertIn(told, out)
                 self.assertIn(f'setups={setups}', out)
                 self.assertEqual('ImportError: blocked' in out, pip == 0, out)     # (the log says which package, and why)
+
+    def test_own_python_with_files_gone_is_set_up_again_once(self):
+        """deps\\python there, but pip does not even start ("No module named 'select'"): get-pip.py failed at every try (0.6.6)."""
+        for whole, told, setups in ((1, 'uses=own', 1), (9, 'get-pip.py failed', 1)):   # (after how many set-ups pip works)
+            with self.subTest(whole=whole), tempfile.TemporaryDirectory() as top:
+                own = Path(top) / 'deps' / 'python' / 'python.exe'
+                own.parent.mkdir(parents=True)
+                own.write_text('')
+                out = ps_text(self.PYTHON_MOCKS + f"$Root = '{top}'; $global:setups = 0; function Find-VenvBase {{ $null }}; "
+                              "function Test-PythonCommand { '3.14.8' }; function Get-PythonFault { $null }; "
+                              "function Invoke-Download { param($u, $to) [IO.File]::WriteAllText($to, '') }; "
+                              f"function Invoke-Python {{ if ($global:setups -lt {whole}) {{ 1 }} else {{ 0 }} }}; "
+                              f"function Get-PythonOutput {{ param($a) @{{ Code = [int]($a[1] -eq 'pip' -and $global:setups -lt {whole}); Output = '' }} }}; "
+                              f"function Install-OwnPython {{ $global:setups++; @{{ Command = @('{own}'); Version = '3.14.8' }} }}; "
+                              "try { Step-Python; 'uses=own' } catch { $_.Exception.Message }; 'setups=' + $global:setups; $global:said")
+                self.assertIn(told, out)
+                self.assertIn(f'setups={setups}', out)
 
     def test_own_python_is_unpacked_again_when_damaged(self):
         for bad, told in ((1, 'uses=3.14.8'), (2, 'does not work after two downloads')):

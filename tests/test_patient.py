@@ -78,6 +78,17 @@ class Patient(Base):
         patient.rmtree(old, self.log)   # (not there: nothing to do)
 
     @WINDOWS
+    def test_a_file_marked_read_only_is_deleted(self):
+        """(0.6.5, two PCs: "access denied" at one header of deps/msvc for as long as it was tried)"""
+        old = self.folder('msvc')
+        os.chmod(old / 'bin' / 'clang-cl.exe', 0o444)
+        with self.assertRaises(PermissionError):
+            os.remove(old / 'bin' / 'clang-cl.exe')
+        patient.rmtree(old, self.log)
+        self.assertFalse(old.exists())
+        self.assertEqual(self.said, [])   # (no waiting)
+
+    @WINDOWS
     def test_a_file_of_the_build_held_for_a_moment(self):
         old = self.dir / 'main' / 'g0236.c'   # (0.6.4: a build ended there, WinError 32)
         old.parent.mkdir()
@@ -143,6 +154,16 @@ class Patient(Base):
             patient.again(refused, 'x', self.log)
         self.assertEqual((len(calls), self.said), (1, []))
 
+    def test_windows_own_block_is_named_with_its_file(self):
+        """Error 4551 (0.6.5, a Spanish PC): the compiler's test program was not let run, and only Python's own trace said so."""
+        root = str(Path(patient.__file__).resolve().parent.parent)
+        policy = OSError(22, 'Una directiva de Control de aplicaciones bloqueó este archivo', os.path.join(root, 'build', 'checks', 'check.exe'))
+        policy.winerror = 4551
+        said = patient.blocked(policy)
+        self.assertIn("Windows' application control blocked " + os.path.join('build', 'checks', 'check.exe') + ' (WinError 4551)', said)
+        self.assertIn('Smart App Control', said)
+        self.assertNotIn('antivirus', said)
+
     def test_other_failures_are_told_at_once(self):
         began = time.monotonic()
         with self.assertRaises(FileNotFoundError):
@@ -196,6 +217,29 @@ class Compiler(Base):
             msvc_deps.put_in_place(str(new), str(old))
         self.assertEqual(left, [])
         self.assertEqual((old / 'bin' / 'clang-cl.exe').read_bytes(), b'llvm.partial')
+
+    @WINDOWS
+    def test_a_folder_that_cannot_be_deleted_gets_the_new_files(self):
+        """One header held for good: the same in both, it stays and the rest is new; another one, it is said and no record is left."""
+        for same in (True, False):
+            with self.subTest(same=same):
+                new, old = self.folder(f'msvc{same}.partial'), self.folder(f'msvc{same}')
+                for d, text in ((new, b'one'), (old, b'one' if same else b'two')):
+                    (d / 'ndis').mkdir()
+                    (d / 'ndis' / 'hashtypes.h').write_bytes(text)
+                    (d / msvc_deps.RECORD).write_bytes(d.name.encode())
+                files = self.held(old / 'ndis' / 'hashtypes.h')
+                with mock.patch.object(msvc_deps, 'log', self.log), mock.patch.object(patient, 'WAIT', 1):
+                    if same:
+                        msvc_deps.put_in_place(str(new), str(old))
+                        self.assertFalse(new.exists())
+                    else:
+                        self.assertRaises(patient.Refused, msvc_deps.put_in_place, str(new), str(old))
+                files[0].close()
+                self.assertEqual((old / msvc_deps.RECORD).is_file(), same)
+                if same:
+                    self.assertEqual((old / msvc_deps.RECORD).read_bytes(), new.name.encode())
+                    self.assertEqual((old / 'bin' / 'clang-cl.exe').read_bytes(), new.name.encode())
 
 
 if __name__ == '__main__':

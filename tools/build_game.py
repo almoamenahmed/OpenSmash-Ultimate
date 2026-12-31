@@ -183,6 +183,9 @@ def run(args, failure, by_code=None):
         if code == again.VIRUS:
             raise Failed("An antivirus blocked a file of OpenSmash (the message above names it). If you trust OpenSmash, restore the file in the "
                          "antivirus's protection history, then go on: it carries on where it stopped.")
+        if code == again.POLICY:
+            raise Failed("Windows' application control (Smart App Control) blocked a program of OpenSmash (the message above names it). It has no "
+                         "exception for one program: OpenSmash cannot be built or played while it is on.")
         if code == again.GONE:
             raise CompilerGone("An antivirus blocked deps\\llvm\\bin\\clang-cl.exe (the compiler was there and was taken away). If you trust OpenSmash, "
                                "restore the file in the antivirus's protection history, then go on: it carries on where it stopped.")
@@ -277,6 +280,88 @@ def romfs_cfg_ok(cfg):
     return True
 
 
+def moved_plain_copy(path, modules):
+    """(a folder moved or copied) path, the plain copy of an .nsz in some dump/nsz that is not there, as the same file in this
+    folder's own dump/nsz when it is there; else None. Never a player's file: only what lies in our dump/nsz is taken."""
+    parts = [p for p in re.split(r"[\\/]+", path) if p]
+    if len(parts) < 4 or [p.lower() for p in parts[-3:-1]] != ["dump", "nsz"] or os.path.lexists(path):
+        return None
+    here = os.path.join(os.path.dirname(os.path.abspath(modules)), "nsz", parts[-1])
+    return here if os.path.isfile(here) and not os.path.islink(here) else None
+
+
+def relocate_plain_copies(modules):
+    """The same for the plain copy of a game given as an .nsz (dump/nsz), which the game's data is read from in place: romfs.crypt and
+    the cfgs name it, and the runtime matches the two names, so both are changed. Cut short anywhere, the next run ends it: romfs.crypt
+    has the new place beside the old one first, the cfgs follow, and only then the old lines go (as OpenSmash.Core GameSource.cs
+    Relink, which does it for the launcher). A file that is not the same data is not taken. Returns the cfgs rewritten."""
+    crypt = os.path.join(modules, "romfs.crypt")
+    if not os.path.isfile(crypt):
+        return []
+    import nca
+    try:
+        lines = nca.crypt_lines(crypt)
+    except (OSError, nca.CryptDamaged):   # (damaged: romfs_cfg_ok says so)
+        return []
+    if any("\ufffd" in l for l in lines):   # (a name that is not UTF-8 would not be written back as it was)
+        return []
+    named = {l.split("\t")[0] for l in lines if "\t" in l}
+    moved = {n: here for n in sorted(named) for here in [moved_plain_copy(n, modules)] if here}
+    texts = {}
+    for name in ("romfs_base.cfg", "romfs_vanilla.cfg", "romfs.cfg"):   # (romfs.cfg last: it is what the game reads)
+        try:
+            with open(os.path.join(modules, name), encoding="utf-8-sig") as f:
+                texts[name] = f.read().splitlines()
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeDecodeError):   # (it may name the file too, and romfs.crypt's lines for it must not go then)
+            return []
+    done = []
+    for old, here in moved.items():
+        def of(line, path):
+            return "\t" in line and nca._same(line.split("\t")[0]) == nca._same(path)
+        own = [l.split("\t", 1)[1] for l in lines if of(l, old)]
+        regions = [(int(p[0]), int(p[1]), int(p[2]), bytes.fromhex(p[3]), bytes.fromhex(p[4])) for p in (r.split("\t") for r in own) if len(p) == 5]
+        at = next((int(t[1]) for t in ([l.strip() for l in x] for x in texts.values())
+                   if len(t) > 1 and t[1].isdigit() and nca._same(t[0]) == nca._same(old)), None)
+        try:   # (long enough, and the data's header where the cfg has it: its size, 0x50)
+            if not regions or os.path.getsize(here) < max(r[1] for r in regions):
+                continue
+            if at is not None:
+                with contextlib.closing(nca.open_source(here, {nca._same(here): regions})) as f:
+                    f.seek(at)
+                    if f.read(8) != (0x50).to_bytes(8, "little"):
+                        log(f"  {here} is not the file the game's data was set up with: left out")
+                        continue
+        except OSError:
+            continue
+        try:
+            keep = crypt + ".before-move"
+            if not os.path.exists(keep):
+                shutil.copyfile(crypt, keep)
+            lines = [l for l in lines if not of(l, here)] + [f"{here}\t{r}" for r in dict.fromkeys(own)]
+            nca.write_crypt(crypt, lines)
+            for name, text in texts.items():
+                new = [here if l.strip() and nca._same(l.strip()) == nca._same(old) else l for l in text]
+                if new == text:
+                    continue
+                cfg = os.path.join(modules, name)
+                if not os.path.exists(cfg + ".before-move"):
+                    shutil.copyfile(cfg, cfg + ".before-move")
+                with open(cfg + ".tmp", "w", encoding="utf-8", newline="\n") as f:
+                    f.write("\n".join(new) + "\n")
+                os.replace(cfg + ".tmp", cfg)
+                texts[name] = new
+                done.append(name)
+            lines = [l for l in lines if not of(l, old) or of(l, here)]
+            nca.write_crypt(crypt, lines)
+        except OSError as e:
+            log(f"  the game's data names its file by its old place and that could not be written ({e})")
+            break
+        log("  the folder was moved or copied: the game's data is read from the plain copy in dump\\nsz here now")
+    return done
+
+
 RELOCATED_CFGS = ("romfs.cfg", "romfs_base.cfg", "romfs_vanilla.cfg")
 
 
@@ -315,11 +400,11 @@ def relocate_cfgs(modules=None, env=os.environ):
     (romfs_cfg_ok) and asked for the game files again - which the update's build cannot ask: "There is no folder ..."
     on 0.5.5's first day (17 PCs with a copied folder, BFDDE6B5/E21F9FFE). Each such line is pointed at this folder's
     dump/modules, when the file is there; the cfg as it was is kept beside it (<name>.before-move). Returns the cfgs
-    rewritten. SSBU_RELOCATE_CFG=0: nothing changed, as before."""
+    rewritten. SSBU_RELOCATE_CFG=0: nothing changed, as before. The plain copy of an .nsz in dump/nsz: relocate_plain_copies."""
     if env.get("SSBU_RELOCATE_CFG", "").strip() == "0":
         return []
     modules = modules or MODULES
-    done = []
+    done = relocate_plain_copies(modules)
     # (files read in place from the game's own encrypted file: romfs.crypt names them as romfs.cfg does, and the
     # runtime matches the two names - such a line is never rewritten, or its decryption would be lost)
     crypt = set()
@@ -370,7 +455,7 @@ def relocate_cfgs(modules=None, env=os.environ):
                 else f"  dump\\modules\\{name}: the same files, written as UTF-8 text now")
         except OSError as e:
             log(f"  dump\\modules\\{name} names its files by their old place and could not be written ({e})")
-    return done
+    return list(dict.fromkeys(done))
 
 
 def aoc_done(modules=None):
@@ -551,21 +636,24 @@ def build_with_newer(recomp, accept):
     """run(*recomp), the game's build. In an update whose compiler is too old (SSBU_COMPILER_OLD) it stops before the
     first compile: then our own compiler is downloaded, as an install does, and it runs again (every object of the old
     compiler is compiled again: their keys name it). Without the download it goes on with the old one, and says so.
-    A compiler that disappears during the build is got again the same way, once (the same version: what is compiled stays)."""
+    A compiler that disappears during the build is got again the same way, once (the same version: what is compiled stays). So is one
+    that is not ours and crashes on a file each time (cc.others)."""
     import cc
     args, failure, by_code = recomp
-    old = "the compiler is too old for this update"
+    old, crashed = "the compiler is too old for this update", "the compiler on this PC crashed"
     try:
-        return run(args, failure, {**by_code, cc.COMPILER_OLD: old})
+        return run_linked(args, failure, {**by_code, cc.COMPILER_OLD: old, cc.COMPILER_CRASHED: crashed})
     except CompilerGone as e:
         if os.environ.get("SSBU_CLANG"):   # (the player's own choice: not replaced)
             raise
         gone = e
         log("  the compiler disappeared during the build: getting it again, once")
     except Failed as e:
-        if str(e) != old:
+        if str(e) not in (old, crashed):
             raise
         gone = None
+        if str(e) == crashed:
+            log(f"  this PC's compiler ({cc.others()}) cannot build the game: getting OpenSmash's own, once")
     os.environ.pop("SSBU_COMPILER_OLD", None)
     major, version = cc.clang_version(cc.CLANG)
     import msvc_deps
@@ -590,7 +678,21 @@ def build_with_newer(recomp, accept):
                          "Setup and press Set up and build again.") from e
         log(f"  WARNING: going on with {version}, older than the clang {cc.MIN_CLANG} OpenSmash needs. Mods may stop working: "
             "ARCropolis, which loads them, does not compile with it. To mend it, open Setup and press Set up and build again.")
-    return run(args, failure, by_code)
+    return run_linked(args, failure, by_code)
+
+
+def run_linked(args, failure, by_code):
+    """run, again when the link stopped at objects that were removed for it (cc.LINK_AGAIN, tools/objcheck.py), twice at most."""
+    import cc
+    again_text = "the link is done again"
+    for _try in range(2):
+        try:
+            return run(args, failure, {**by_code, cc.LINK_AGAIN: again_text})
+        except Failed as e:
+            if str(e) != again_text:
+                raise
+        log("  what the linker could not use is made again")
+    return run(args, failure, {**by_code, cc.LINK_AGAIN: by_code.get(cc.LINK_FAILED, failure)})
 
 
 class CompilerDownload:
@@ -1067,6 +1169,8 @@ def can_ask():
 def unattended_hint(key):
     setup = ("the setup (tools/install_opensmash.ps1)" if HOST == "windows" else
              "the setup (install-opensmash.sh)" if LINUX else "the setup (Install OpenSmash.command)")
+    if NO_INPUT:   # (the launcher's: it reads need_folder's line and asks)
+        return " The build needs it: start OpenSmash again and choose the folder when it asks."
     return (f" Nobody can answer here, so the build stops: run {setup} once, or tools/build_game.py in a terminal, "
             f"and give the folder (it is remembered in dump/build_folders.txt); or pass --{key} FOLDER.")
 
@@ -1099,6 +1203,9 @@ def usable_folders(game, keys, saved):
             problem = str(e).split("\n")[0]
     if found and not problem and update_gone(found[2]):   # (0.6.4's 0CB30B71: the base game still reads, its update was deleted)
         problem = f"the game's {(set_up_from()[1] + ' update').strip()} is not in {game} any more"
+    if found and not problem and set_up_from()[0] and not same_game(set_up_from()[0], game_identity(found[2])):
+        # (another copy or version in its place: nothing is mixed, as nothing of it is read. 0.6.5 stopped there at every opening)
+        problem = f"{game} now has {describe_identity(game_identity(found[2]), found[2].get('display_version'))}, another copy than this folder's"
     if problem:
         log(f"  the game files are not read again ({problem}): not needed, the game is set up already "
             "(dump\\exefs, dump\\modules). DLC added since the last build is turned on once the folders are there again")
@@ -1203,9 +1310,13 @@ def game_identity(rec):
 
 
 def describe_identity(line, display=None):
-    """For a person: the version as the game shows it (13.0.5) when known, else the title version."""
+    """For a person: the version as the game shows it (13.0.5) when known, else the title version. (An update's title version decides:
+    one called itself 13.0.2 and had another number than the 13.0.2 before it.)"""
+    import game_version
     _app, kind, version = (line.split() + ["-", "-", "-"])[:3]
     what = "the game's update" if kind == "update" else "the game"
+    if display and kind == "update" and version.isdigit():
+        display = game_version.program_version({"kind": kind, "version": int(version), "display_version": display})
     if display:
         return f"{display} ({what})"
     return f"{what} (title version v{int(version) >> 16})" if version.isdigit() else what
@@ -1239,14 +1350,26 @@ def check_same_game(rec):
     mix in another: its program, data and fighters would no longer match."""
     was, was_display = set_up_from()
     now = game_identity(rec)
+    if was and was.split()[0].lower() != now.split()[0].lower():   # (0.6.5: "now has 1.0.0 (the game)", and it was another game's 1.0.0)
+        import gamefiles
+        import game_version
+        raise Failed(f"The game folder has another game ({gamefiles.where(rec)}), not Super Smash Bros. Ultimate. Put the game and its "
+                     f"{game_version.REQUIRED} update back in that folder, or choose the folder they are in. This OpenSmash folder stays as it is: no new one is needed.")
     if update_gone(rec):
         import game_version
         version = was_display or game_version.REQUIRED
         raise Failed(f"The game folder has the game, but no longer its {version} update, and the update is needed again. "
                      f"Put the {version} update (.nsp) back in that folder. This OpenSmash folder stays as it is: no new one is needed.")
     if was and not same_game(was, now):
-        raise Failed(f"This OpenSmash folder was set up from {describe_identity(was, was_display)}, but the game "
-                     f"folder now has {describe_identity(now, rec['display_version'])} to build from. One folder is "
+        import game_version
+        if game_version.scan_problem(rec):   # (no new folder helps there: that version is played nowhere)
+            raise Failed(f"The game folder now has {describe_identity(now, rec.get('display_version'))}, and OpenSmash needs {game_version.REQUIRED}. "
+                         f"Put the {game_version.REQUIRED} update (.nsp) in that folder. This OpenSmash folder stays as it is: no new one is needed.")
+        before, after = describe_identity(was, was_display), describe_identity(now, rec.get("display_version"))
+        if before == after:   # (never "from 13.0.5, but now 13.0.5")
+            before, after = describe_identity(was), f"another copy, {describe_identity(now)}"
+        raise Failed(f"This OpenSmash folder was set up from {before}, but the game "
+                     f"folder now has {after} to build from. One folder is "
                      "set up from one copy of the game: set up the other one in a new OpenSmash folder.")
 
 
@@ -1434,14 +1557,14 @@ def write_romfs_cfg(game, keys, the_program):
     path, _title, program, result = the_program()
     problem = game_version.scan_problem(program)   # (told by the scan: no decrypting a version that can't be used)
     if problem:
-        raise Failed(problem)
+        raise Failed(problem + gamefiles.other_update(result["contents"]))
     cfg = os.path.join("dump", "modules", "romfs.cfg")
     state = program["romfs"]
     if state == "plain":   # readable in place
         run([sys.executable, os.path.join("tools", "nca.py"), "romfs-cfg", *nca_ref(program), "--keys", keys, "--out", cfg],
             f"The game data inside {gamefiles.where(program)} can't be read in place (see above). Put the game's data in "
             f"{game} as romfs.bin: unencrypted, with the 13.0.5 update applied (setup guide part 2).")
-    elif state == "encrypted" and data_in_place() and not decrypted_copy(program):   # (no decrypted copy: read where it is, decrypted as read)
+    elif state == "encrypted" and (data_in_place() or plain_copy_of_ours(program)) and not decrypted_copy(program):   # (no decrypted copy: read where it is, decrypted as read)
         log(f"  {gamefiles.where(program)}: the game's data read in place, decrypted as it is read (SSBU_DATA_IN_PLACE=1: "
             "no copy; the file must stay where it is)")
         run([sys.executable, os.path.join("tools", "nca.py"), "romfs-cfg", *nca_ref(program), "--keys", keys, "--out", cfg, "--in-place"],
@@ -1459,7 +1582,7 @@ def write_romfs_cfg(game, keys, the_program):
                          f"OpenSmash also needs the game itself (its program .nca, or its .nsp) in {game}, next to it."
                          + (" " + hint if hint else ""))
         base_cfg = os.path.join("dump", "modules", "romfs_base.cfg")
-        if base["romfs"] != "plain" and data_in_place() and not decrypted_copy(base):   # (the base read where it is: no decrypted copy of it)
+        if base["romfs"] != "plain" and (data_in_place() or plain_copy_of_ours(base)) and not decrypted_copy(base):   # (the base read where it is: no decrypted copy of it)
             log(f"  {gamefiles.where(base)}: the game's own data read in place, decrypted as it is read (SSBU_DATA_IN_PLACE=1: "
                 "no copy; the file must stay where it is)")
             base_ref = [*nca_ref(base), "--in-place"]
@@ -1522,6 +1645,16 @@ def data_in_place():
     stay where it was at install (as a romfs.bin read in place must), and each read costs its decryption (AES
     instructions: measured per GB in the handoff)."""
     return os.environ.get("SSBU_DATA_IN_PLACE", "").strip() == "1"
+
+
+def plain_copy_of_ours(record):
+    """Whether the game was given as an .nsz, and this NCA lies in the plain copy tools/nsz.py made of it (dump/nsz). That copy is
+    OpenSmash's own and stays, so with "Save disk space" off too the data is read from it: a decrypted copy beside it was
+    14 GB more, and nothing read the first one again. SSBU_DATA_IN_PLACE=0, by hand: decrypted all the same."""
+    if os.environ.get("SSBU_DATA_IN_PLACE", "").strip() == "0":
+        return False
+    ours = os.path.normcase(os.path.realpath(os.path.join(ROOT, "dump", "nsz"))) + os.sep
+    return os.path.normcase(os.path.realpath(record["path"])).startswith(ours)
 
 
 def unverified_warning(report):
@@ -2427,11 +2560,9 @@ def build_linux_program(jobs, dll=False, gen_jobs=None, ahead=None):
     if ahead:
         ahead.finish()
     tc = linux_toolchain()
-    import isa
-    vkd3d = os.path.join(tc.VKD3D_BUILD, "linux")
-    # (built again for another instruction set; and without a record, as an older version built it: with its
-    # flags, isa.LEGACY_CLANG, which are no target's today)
-    if not os.path.isfile(os.path.join(vkd3d, "libvkd3d-shader.a")) or (isa.recorded(vkd3d) or (None,))[0] != tc.ISA:
+    # (built again for another instruction set or with another C library's headers; and without a record, as an older version
+    # built it: with its flags, isa.LEGACY_CLANG, which are no target's today)
+    if not tc.vkd3d_current():
         log(f"  the shader compiler (vkd3d-shader), once (for {tc.ISA}):")
         run([sys.executable, os.path.join("tools", "linux", "build_vkd3d.py"), "linux"],
             "vkd3d-shader could not be built (see above).")
@@ -2604,7 +2735,9 @@ def main():
             check_tools(fetch=False)
             log("\nThe tools are ready.")
         else:
-            build(a)
+            import build_lock
+            with build_lock.hold(ROOT, log):   # (another build of this folder ends first)
+                build(a)
     except Failed as e:
         import disk_room
         full = disk_room.when_full(ROOT)   # (what failed for want of space says something else, or nothing)
@@ -2616,6 +2749,12 @@ def main():
     except OSError as e:
         import disk_room
         full = disk_room.when_full(ROOT)
+        blocked = patient.blocked(e)
+        if blocked and not full:   # (0.6.5: the compiler's test program, and only Python's own trace said so)
+            import traceback
+            traceback.print_exc()
+            log(f"\nERROR: {blocked}")
+            return 1
         if not full:
             raise
         log(f"\nERROR: {full} ({e})")

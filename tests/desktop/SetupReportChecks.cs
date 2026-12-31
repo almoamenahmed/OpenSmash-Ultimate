@@ -9,6 +9,9 @@ using Avalonia.Threading;
 using OpenSmash;
 using OpenSmash.Core;
 
+// (an error of Windows with a stack of its own: the web view's own comes from inside its package)
+sealed class WebViewSize(string stack,uint code):System.Runtime.InteropServices.COMException("x",unchecked((int)code)){public override string? StackTrace=>stack;}
+
 static class SetupReportChecks
 {
     static void Check(bool ok,string message){if(!ok)throw new Exception(message);Console.WriteLine("PASS "+message);}
@@ -34,6 +37,8 @@ static class SetupReportChecks
         SetupReport.UseLimiter(new SetupReport.Limiter(null,100));   // (more than a run's 3 here; the limits are tests/core's)
         try
         {
+            Check(LauncherCrash.Expected(new WebViewSize("   at Avalonia.Controls.Win.WebView2.WebView2BaseAdapter.SizeChangedCore(PixelSize)",0x8007139F))&&!LauncherCrash.Expected(new WebViewSize("   at OpenSmash.Visuals.ClassicSurface.Render()",0x8007139F))
+                &&!LauncherCrash.Expected(new WebViewSize("   at Avalonia.Controls.Win.WebView2.WebView2BaseAdapter.SizeChangedCore(PixelSize)",0x80004005)),"launcher crash: the web view that ends while the window changes its size is no crash, any other error there is");
             Check(LauncherCrash.Expected(new HttpRequestException("x"))&&LauncherCrash.Expected(new System.Runtime.InteropServices.COMException("x",unchecked((int)0x80004004)))&&!LauncherCrash.Expected(new System.Runtime.InteropServices.COMException("x",unchecked((int)0x80004005)))&&LauncherCrash.Expected(new AggregateException(new OperationCanceledException()))&&!LauncherCrash.Expected(new NullReferenceException()),
                   "launcher crash: a lost connection or a cancel is not reported, the rest is");
             var window=new MainWindow(["--project",repo],repo,enableBackgroundActions:false);
@@ -81,8 +86,22 @@ static class SetupReportChecks
             Check(Told(silent)=="exit 3, no error text; last step: none"&&Told(named)=="ERROR: The build stopped","update stop: another exit code: "+Told(silent)+" | "+Told(named));
             Check(Told(new OperationCanceledException("The operation was canceled."))=="stopped"&&Told(new TaskCanceledException("too long"))=="too long"&&Told(null)=="","update stop: only the player's own stop is \"stopped\"");
             Check(Says(outside)=="Another program ended the build, perhaps an antivirus. Try again."&&Says(named).Contains("The build stopped")&&!Says(silent).Contains("antivirus"),"update stop: what the player reads: "+Says(outside));
+            // (0.6.7) Linux' loader and Steam's overlay: said once for every program, and nothing that stops an update
+            const string steam="ERROR: ld.so: object '/home/x/.local/share/Steam/steamrt32/gameoverlayrenderer.so' from LD_PRELOAD cannot be preloaded (wrong ELF class: ELFCLASS32): ignored.";
+            Check(Told(Ended(125,"","one",steam,"Error: unable to start container \"opensmash\"",steam))=="Error: unable to start container \"opensmash\""&&Told(Ended(3,"","one",steam)).StartsWith("exit 3, no error text"),"update stop: Steam's overlay is not the error");
             var virus=Ended(1,"Build the game","[9/9] Build the game","ERROR: An antivirus blocked build\\ssbu.exe (Windows error 225: a virus or unwanted software). Look in it.","ERROR: An antivirus blocked a file of OpenSmash (the message above names it).");
             Check(Says(virus)==OpenSmash.Core.Antivirus.Advice.Replace("{0}","build\\ssbu.exe"),"update stop: an antivirus, and its file: "+Says(virus));
+            var policy=Ended(1,"Build the game","[1/9] Check the tools","OSError: [WinError 4551] Una directiva de Control de aplicaciones bloqueó este archivo","ERROR: Windows' application control blocked build\\checks\\check.exe (WinError 4551). With Smart App Control on.","ERROR: The build stopped (the message above says why).");
+            Check(Says(policy)==OpenSmash.Core.SmartAppControl.FileAdvice.Replace("{0}","build\\checks\\check.exe"),"update stop: Windows' application control, and its file: "+Says(policy));
+            // (0.6.5) the setup's closing words are the same for every stop: the code is made of the error before them
+            var caused=Ended(1,"Build the game","two","ERROR: The build stopped (the message above says why). Fix that, then run OpenSmash.exe again.");
+            kind.GetProperty("Cause")!.SetValue(caused,"zlib.error: Error -3 while decompressing data");
+            Check(Told(caused)=="zlib.error: Error -3 while decompressing data"&&((string)typeof(MainWindow).GetMethod("StepSays",BindingFlags.Static|BindingFlags.NonPublic)!.Invoke(null,[caused.Message,caused])!).EndsWith("zlib.error: Error -3 while decompressing data"),"update stop: the error itself, not the closing words: "+Told(caused));
+            typeof(MainWindow).GetMethod("ReportUpdateStop",flags)!.Invoke(window,[project,caused,"rebuild"]);
+            Until(()=>File.Exists(request),"setup report: the report of a build with a known cause written");
+            string first=Request(request).GetProperty("exception").GetString()!;
+            Check(first.Contains("update: rebuild: zlib.error: Error -3"),"setup report: a build's own error first: "+first);   // ("[code] where: error")
+            File.Delete(request);
             // (0.6.4) ended with 1 as Task Manager does, or as Windows shuts down: said the same, with the place it had got to
             string Full(Exception e)=>(string)typeof(MainWindow).GetMethod("StepSays",BindingFlags.Static|BindingFlags.NonPublic)!.Invoke(null,[e.Message,e])!;
             bool Outside(Exception e)=>(bool)kind.GetProperty("FromOutside")!.GetValue(e)!;

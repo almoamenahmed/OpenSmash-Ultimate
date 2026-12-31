@@ -82,6 +82,9 @@ class GameSourceTests(unittest.TestCase):
         self.assertEqual(describe(identity(update)), "the game's update (title version v31)")
         self.assertEqual(describe(identity(update), '13.0.5'), "13.0.5 (the game's update)")
         self.assertEqual(describe('01006A800016E000 base -'), 'the game')
+        # an update's title version decides, not the name it gives itself (0.6.5: "set up from 13.0.2, but now has 13.0.2")
+        self.assertEqual(describe(identity(update), '13.0.2'), "13.0.5 (the game's update)")
+        self.assertEqual(describe('01006A800016E000 update 1835008', '13.0.2'), "13.0.2 (the game's update)")
 
 
 class BuildStepsTests(unittest.TestCase):
@@ -158,6 +161,15 @@ class BuildStepsTests(unittest.TestCase):
         self.ns['build'](self.args)
         return asked
 
+    def test_another_game_in_the_folder_is_named(self):
+        """0.6.5: "the game folder now has 1.0.0 (the game)", and it was another game's 1.0.0."""
+        real = runpy.run_path(str(ROOT / 'tools/build_game.py'), run_name='build_game_steps')['check_same_game']
+        real.__globals__.update(SOURCE=str(self.top / 'source.txt'))
+        (self.top / 'source.txt').write_text('01006A800016E000 update 2031616\n13.0.5\tupdate.nsp\tprog.nca\n', encoding='utf-8')
+        with self.assertRaises(real.__globals__['Failed']) as said:
+            real(dict(self.BASE_ONLY, app='0100D9F01D474000', container='Another Game.xci'))
+        self.assertIn('another game (base.nca in Another Game.xci), not Super Smash Bros. Ultimate', str(said.exception))
+
     def test_update_deleted_after_the_set_up_is_not_needed(self):
         self.assertEqual(self.launcher_update(self.BASE_ONLY), [])
         said = '\n'.join(self.logged)
@@ -169,13 +181,32 @@ class BuildStepsTests(unittest.TestCase):
         self.launcher_update(dict(self.program, display_version='13.0.5'))
         self.assertNotIn('are not read again', '\n'.join(self.logged))
 
+    OLDER = dict(app='01006A800016E000', kind='update', version=1835008, display_version='13.0.2', path='u.nsp', name='u.nca', container='u.nsp',
+                 title_id='01006A800016E000')
+    MERGED = dict(BASE_ONLY, version=2031616, display_version='13.0.5', data_version='13.0.5')   # (a base with the update merged in)
+
+    def test_another_copy_is_not_needed_once_all_is_set_up(self):
+        """0.6.5: the folder is whole and only its program is to be built again, and the update stopped at every opening because the game folder had
+        another update in it. Nothing of it is read, so nothing is mixed."""
+        for other, said in ((self.OLDER, "now has 13.0.2 (the game's update), another copy"), (self.MERGED, 'now has 13.0.5 (the game), another copy')):
+            with self.subTest(said):
+                self.logged.clear()
+                self.args.game, self.args.keys = str(self.game), str(self.top / 'keys')   # (build() took them back the first time)
+                self.assertEqual(self.launcher_update(other), [])
+                self.assertIn(said, '\n'.join(self.logged))
+                self.assertIsNone(self.aoc_call())
+
     def test_another_copy_of_the_game_is_still_refused(self):
-        for other in (dict(self.program, version=1966080, display_version='13.0.4'),            # another update
-                      dict(self.BASE_ONLY, version=2031616, display_version='13.0.5', data_version='13.0.5')):   # a base with it merged in
-            with self.subTest(other['kind']):
-                with self.assertRaises(self.ns['Failed']) as e:
-                    self.launcher_update(other)
-                self.assertIn('set up the other one in a new OpenSmash folder', str(e.exception))
+        with self.assertRaises(self.ns['Failed']) as e:   # (its data would be mixed with the program of the first)
+            self.launcher_update(self.MERGED, romfs=False)
+        self.assertIn("was set up from 13.0.5 (the game's update), but the game folder now has 13.0.5 (the game) to", str(e.exception))
+        self.assertIn('set up the other one in a new OpenSmash folder', str(e.exception))
+
+    def test_an_older_update_is_named_with_the_one_that_is_needed(self):
+        with self.assertRaises(self.ns['Failed']) as e:
+            self.launcher_update(self.OLDER, romfs=False)
+        self.assertIn("now has 13.0.2 (the game's update), and OpenSmash needs 13.0.5. Put the 13.0.5 update (.nsp) in that folder", str(e.exception))
+        self.assertNotIn('in a new', str(e.exception))
 
     def test_damaged_data_asks_for_the_update_not_for_a_new_folder(self):
         with self.assertRaises(self.ns['Failed']) as e:
@@ -711,7 +742,7 @@ class UnattendedFolderTests(unittest.TestCase):
         with self.assertRaises(self.ns['Failed']) as stop:   # (none saved: stops, naming the folder and the way out)
             self.ask('keys', {})
         self.assertIn('Folder with your keys', str(stop.exception))
-        self.assertIn('--keys', str(stop.exception))
+        self.assertIn('start OpenSmash again and choose the folder', str(stop.exception))
         self.assertIsNone(self.ask('firmware', {}))   # (optional: none, the open fonts)
         self.ns['FOLDERS'] = dict(self.ns['FOLDERS'], game=(self.ns['FOLDERS']['game'][0], str(self.game), self.ns['FOLDERS']['game'][2]))
         self.assertEqual(self.ask('game', {}), str(self.game))   # (nothing saved, the default is a folder: as Enter takes it)
@@ -719,7 +750,8 @@ class UnattendedFolderTests(unittest.TestCase):
         gone = str(self.top / 'gone')
         with self.assertRaises(self.ns['Failed']) as stop:   # (last time's folder is not there any more)
             self.ask('game', {'game': gone})
-        self.assertIn('Nobody can answer here', str(stop.exception))
+        self.assertIn('start OpenSmash again and choose the folder', str(stop.exception))   # (the launcher asks: need_folder)
+        self.assertNotIn('Nobody can answer', str(stop.exception))
 
     def test_the_launcher_is_told_which_folder(self):
         # (0.5.7's update builds: the build names the folder it stops for, and the launcher asks for it)
@@ -741,6 +773,18 @@ class UnattendedFolderTests(unittest.TestCase):
                 self.assertFalse(self.ns['can_ask']())
                 with self.assertRaises(self.ns['Failed']):
                     self.ask('game', {})
+
+    def test_what_windows_blocks_is_said_with_its_file(self):
+        def refused(_args):
+            error = OSError(22, 'Una directiva de Control de aplicaciones bloqueó este archivo', str(ROOT / 'build' / 'checks' / 'check.exe'))
+            error.winerror = 4551
+            raise error
+        said = []
+        self.ns.update(build=refused, log=lambda text='': said.append(text))
+        with mock.patch.object(sys, 'argv', ['build_game.py', '--no-input']), mock.patch.dict(os.environ), mock.patch('sys.stderr', new_callable=io.StringIO) as trace:
+            self.assertEqual(self.ns['main'](), 1)
+        self.assertIn("ERROR: Windows' application control blocked " + os.path.join('build', 'checks', 'check.exe') + ' (WinError 4551)', said[-1])
+        self.assertIn('Traceback', trace.getvalue())   # (for the report)
 
     def test_flag_parsed_and_passed_by_the_launcher_build(self):
         given = []
@@ -914,6 +958,34 @@ class CompilerDownloadTests(unittest.TestCase):
             self.assertEqual((runs, asked), count, kw)
             self.assertIn(name, error)
             self.assertNotIn('memory', error)
+
+    def test_a_compiler_that_is_not_ours_and_crashes_is_replaced_once(self):
+        """(0.6.5: Swift's clang on the PATH) and a link that stopped at what could be removed is done again, twice at most"""
+        import cc
+
+        def build(ends, download=0):
+            left, runs = list(ends), []
+            self.deps.result, self.deps.accepted[:] = download, []
+            self.deps.record, self.problems = {'license_accepted': '2026-12-30'}, []
+            with mock.patch.dict(os.environ), mock.patch('importlib.reload', lambda module: module), \
+                    mock.patch.object(cc, 'clang_version', lambda clang: (21, 'clang version 21.1.6')), \
+                    mock.patch.object(subprocess, 'run', lambda args, **kw: runs.append(1) or subprocess.CompletedProcess(args, left.pop(0))):
+                os.environ.pop('SSBU_CLANG', None)
+                try:
+                    self.ns['build_with_newer']((['recomp'], 'the build failed', {cc.LINK_FAILED: 'the linker stopped'}), False)
+                except self.ns['Failed'] as e:
+                    return len(runs), len(self.deps.accepted), str(e)
+            return len(runs), len(self.deps.accepted), None
+        crash, link = cc.COMPILER_CRASHED, cc.LINK_AGAIN
+        self.assertEqual(build([crash, 0]), (2, 1, None))
+        self.assertEqual(build([crash, crash])[:2], (2, 1))
+        runs, asked, error = build([crash], OSError('no network'))
+        self.assertEqual((runs, asked), (1, 1))
+        self.assertIn("OpenSmash's own could not be downloaded", error)
+        self.assertEqual(build([link, 0]), (2, 0, None))
+        self.assertEqual(build([link, link, 0]), (3, 0, None))
+        self.assertEqual(build([link, link, link]), (3, 0, 'the linker stopped'))
+        self.assertEqual(build([crash, link, 0]), (3, 1, None))
 
     def test_an_update_with_a_broken_visual_studio(self):
         """(0.6.4: its Windows SDK gone, the check failed, the build went on, and every file of the game's C failed)"""
@@ -1157,6 +1229,98 @@ class RelocateCfgTests(unittest.TestCase):
         (self.modules / 'romfs.crypt').write_text(f'{old}\t0\t10\t0\t{"0" * 32}\t{"0" * 16}\n', encoding='utf-8')
         self.assertEqual(self.ns['relocate_cfgs'](str(self.modules), env={}), [])
         self.assertIn(self.old, self.cfg.read_text(encoding='utf-8'))
+
+    # ---- a game given as an .nsz: its plain copy in dump/nsz, read in place (romfs.crypt names it too)
+    def plain_copy(self, old='D:\\Super Smash Bros. Ultimate\\dump\\nsz\\Gam\u00e9.nsp', folder='nsz'):
+        """The copy in this folder's dump/<folder>, its data's header at 512 encrypted; the crypt and the cfgs name `old`."""
+        from Cryptodome.Cipher import AES
+        import nca
+        key, counter = b'k' * 16, b'c' * 8
+        body = bytearray(4096)
+        clear = (0x50).to_bytes(8, 'little') + bytes(8)
+        stream = AES.new(key, AES.MODE_ECB).encrypt(counter + (512 // 16).to_bytes(8, 'big'))
+        body[512:528] = bytes(a ^ b for a, b in zip(clear, stream))
+        here = self.modules.parent / folder / old.replace('\\', '/').split('/')[-1]
+        here.parent.mkdir(exist_ok=True)
+        here.write_bytes(body)
+        self.other = f'{self.game}\t0\t16\t0\t{"1" * 32}\t{"2" * 16}'
+        self.region = f'256\t4096\t0\t{key.hex()}\t{counter.hex()}'
+        nca.write_crypt(str(self.modules / 'romfs.crypt'), [f'{old}\t{self.region}', self.other])
+        (self.modules / 'romfs_base.cfg').write_text(f'{old}\n512\n', encoding='utf-8')
+        self.write('layered', f'{self.modules / "romfs.layers"}', old, f'{self.modules / "romfs_update.bin"}')
+        return old, here
+
+    def state(self):
+        return {n: (self.modules / n).read_text(encoding='utf-8') for n in ('romfs.cfg', 'romfs_base.cfg', 'romfs.crypt')}
+
+    def assertMoved(self, here):
+        import nca
+        said = self.state()
+        self.assertEqual(said['romfs_base.cfg'], f'{here}\n512\n')
+        self.assertEqual(said['romfs.cfg'].split('\n')[2], str(here))
+        self.assertEqual(sorted(nca.crypt_lines(str(self.modules / 'romfs.crypt'))), sorted([f'{here}\t{self.region}', self.other]))
+        self.assertTrue(self.ns['romfs_cfg_ok'](str(self.cfg)))
+
+    def test_the_plain_copy_of_an_nsz_moves_with_the_folder(self):
+        _old, here = self.plain_copy()
+        self.assertFalse(self.ns['romfs_cfg_ok'](str(self.cfg)))
+        self.assertEqual(self.ns['relocate_cfgs'](str(self.modules), env={}), ['romfs_base.cfg', 'romfs.cfg'])
+        self.assertMoved(here)
+        self.assertEqual(self.ns['relocate_cfgs'](str(self.modules), env={}), [])
+
+    def test_the_plain_copy_cut_short_at_each_write(self):
+        import nca
+        for stop in range(1, 5):
+            with self.subTest(stop=stop):
+                _old, here = self.plain_copy()
+                left, write, replace = [stop], nca.write_crypt, os.replace
+
+                def count():
+                    left[0] -= 1
+                    if not left[0]:
+                        raise KeyboardInterrupt
+
+                def crypt(*a):
+                    count()
+                    write(*a)
+
+                def put(a, b):
+                    if str(a).endswith('.tmp'):
+                        count()
+                    replace(a, b)
+                with mock.patch.object(nca, 'write_crypt', crypt), mock.patch.object(os, 'replace', put), self.assertRaises(KeyboardInterrupt):
+                    self.ns['relocate_cfgs'](str(self.modules), env={})
+                crypted = {l.split('\t')[0] for l in nca.crypt_lines(str(self.modules / 'romfs.crypt'))}
+                self.assertIn(self.state()['romfs.cfg'].split('\n')[2], crypted)   # (never read without its lines)
+                self.ns['relocate_cfgs'](str(self.modules), env={})
+                self.assertMoved(here)
+
+    def test_a_plain_copy_that_is_not_ours_or_not_the_same_is_left(self):
+        # (a player's file, whatever its folder is called; one of another folder; other data; cut short; the switch)
+        for what in ('player', 'player nsz', 'elsewhere', 'other data', 'short', 'switch', 'not utf-8'):
+            with self.subTest(what=what):
+                old = {'player': 'E:\\my game\\Game.nsp', 'player nsz': 'E:\\nsz\\Game.nsp'}.get(what, 'D:\\OpenSmash\\dump\\nsz\\Game.nsp')
+                _old, here = self.plain_copy(old)
+                if what == 'elsewhere':
+                    here.unlink()
+                elif what == 'other data':
+                    here.write_bytes(bytes(4096))
+                elif what == 'short':
+                    here.write_bytes(here.read_bytes()[:-1])
+                was = self.state()
+                if what == 'not utf-8':   # (a cfg that cannot be read may name the file too: nothing is changed)
+                    (self.modules / 'romfs_vanilla.cfg').write_bytes(b'layered\nD:\\Gam\xe9s\\x\n')
+                self.assertEqual(self.ns['relocate_cfgs'](str(self.modules), env={'SSBU_RELOCATE_CFG': '0'} if what == 'switch' else {}), [])
+                self.assertEqual(self.state(), was)
+
+    def test_a_copied_folder_whose_first_is_still_there_is_left(self):
+        first = Path(self.temp.name) / 'first' / 'dump' / 'nsz' / 'Game.nsp'
+        first.parent.mkdir(parents=True)
+        _old, here = self.plain_copy(str(first))
+        first.write_bytes(here.read_bytes())
+        was = self.state()
+        self.assertEqual(self.ns['relocate_cfgs'](str(self.modules), env={}), [])
+        self.assertEqual(self.state(), was)
 
     def test_not_utf8_is_left(self):
         raw = f'{self.old}\\base-0100\\romfs.bin\n0\n'.encode('utf-8').replace(b'Ultimate', b'Ultim\xe0te')

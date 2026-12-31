@@ -13,6 +13,7 @@ int menu_tab_visible(void);          /* (not menu_visible) only the NEWS tab on 
  * a 1920x1080 picture, y up, as the game's hands). */
 void menu_corner(const char *modes, int lit);
 int menu_corner_hit(float x, float y);
+void menu_arena_note(const char *text, int kind);   /* (hle_rb_core.c) can the people here play and watch with rollback; NULL: no note */
 
 /* The window's thread (Win32 window procedure, Linux's SDL loop): keys while the menu is open
  * (Esc also while it is closed), and typed characters (printable ASCII). */
@@ -45,6 +46,7 @@ int menu_shader_wait(const struct ShaderPrep *p);
  * click: close; L / R, Tab, the wheel: the other posts. */
 /* A message at the bottom of the picture for a few seconds (from any thread). */
 void menu_toast(const char *text);
+const char *menu_text(const char *source);   /* a text in the player's language (the render thread) */
 int menu_too_old(void);   /* the lobby or the host refuses this game for its version: said, and what to do (1); else 0 */
 int menu_lobby_refused(void);   /* that, or the lobby's words when the player has to sign in first */
 void menu_toast_for(const char *text, unsigned ms);   /* (the same, shown ms from its first draw) */

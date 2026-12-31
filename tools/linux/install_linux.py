@@ -96,18 +96,22 @@ PARTS = [
 # What the build and the game need from the distribution, by package manager
 PACKAGES = {
     "apt": ["clang", "lld", "llvm", "g++", "bison", "flex", "libsdl2-dev", "libopus-dev", "libvpx-dev", "libvulkan1",
-            "mesa-vulkan-drivers", "vulkan-tools", "zenity", "python3-venv", "fontconfig", "fonts-dejavu-core"],
+            "mesa-vulkan-drivers", "vulkan-tools", "zenity", "python3-venv", "fontconfig", "fonts-dejavu-core", "libavcodec-dev"],
     "dnf": ["clang", "lld", "llvm", "gcc-c++", "bison", "flex", "SDL2-devel", "opus-devel", "libvpx-devel", "vulkan-loader",
             "mesa-vulkan-drivers", "vulkan-tools", "zenity", "python3", "python3-devel", "fontconfig", "dejavu-sans-mono-fonts"],
     "pacman": ["clang", "lld", "llvm", "gcc", "bison", "flex", "sdl2", "opus", "libvpx", "vulkan-icd-loader",
-               "vulkan-tools", "zenity", "python", "fontconfig", "ttf-dejavu"],
+               "vulkan-tools", "zenity", "python", "fontconfig", "ttf-dejavu", "ffmpeg"],
     "zypper": ["clang", "lld", "llvm", "gcc-c++", "bison", "flex", "SDL2-devel", "libopus-devel", "libvpx-devel",
                "libvulkan1", "vulkan-tools", "zenity", "python3", "fontconfig", "dejavu-fonts"],
 }
-# Those the build does without (the game needs a Vulkan driver, but which one is the graphics card's)
+# Those the build does without (the game needs a Vulkan driver, but which one is the graphics card's; without FFmpeg's
+# libavcodec the few H.264 movies stay black: runtime/gpu_h264.c. Not in dnf's and zypper's lists: untested there)
 OPTIONAL = {"libvulkan1", "vulkan-loader", "vulkan-icd-loader", "mesa-vulkan-drivers", "vulkan-tools", "zenity",
             "python3-devel",   # (py7zr's parts are compiled where they have no wheel for this Python yet: 3.15)
-            "fontconfig", "fonts-dejavu-core", "dejavu-sans-mono-fonts", "ttf-dejavu", "dejavu-fonts"}
+            "fontconfig", "fonts-dejavu-core", "dejavu-sans-mono-fonts", "ttf-dejavu", "dejavu-fonts",
+            "libavcodec-dev", "ffmpeg"}
+# Those an update asks no password for when nothing else is missing (0.6.6 put them on the lists of PCs that were set up already)
+NOT_ASKED_AGAIN = {"libavcodec-dev", "ffmpeg"}
 # In a container (tools/linux/container.sh), also what a desktop has and a container's image has not: the window's and
 # the sound's libraries, which SDL and the launcher load as they start. And, where each card has a package of its own,
 # the graphics card's Vulkan driver (container_packages; NVIDIA's comes from the system: distrobox --nvidia, Toolbx)
@@ -596,6 +600,8 @@ def update_from_zip(old, new, new_date):
         else:
             info("the old version's file list could not be read: files the new version dropped stay")
         _code, old_lobby, _e = http(f"https://raw.githubusercontent.com/{REPO_OWNER}/{REPO_NAME}/{old}/online_server.txt")
+        import build_lock   # (its programs would go on with half of the new sources)
+        build_lock.wait(ROOT, info)
         changed = 0
         for rel, member in files.items():
             to = os.path.join(ROOT, rel)
@@ -905,7 +911,8 @@ def build_tools():
     for name, code, libraries in (("c++", "#include <stdio.h>\n#include <string>\n#include <mutex>", []),
                                   ("sdl2", "#include <SDL2/SDL_version.h>", ["-l:libSDL2-2.0.so.0"]),
                                   ("opus", "#include <opus/opus.h>", ["-lopus"]),
-                                  ("vpx", "#include <vpx/vpx_decoder.h>", ["-lvpx"])):
+                                  ("vpx", "#include <vpx/vpx_decoder.h>", ["-lvpx"]),
+                                  ("avcodec", "#include <libavcodec/avcodec.h>", ["-lavcodec"])):
         if links(code, *libraries):
             have.add(name)
     return have
@@ -915,7 +922,7 @@ def build_tools():
 SERVES = {
     "llvm": {"clang", "lld", "llvm"}, "c++": {"g++", "gcc-c++", "gcc"}, "bison": {"bison"}, "flex": {"flex"},
     "sdl2": {"libsdl2-dev", "SDL2-devel", "sdl2"}, "opus": {"libopus-dev", "opus-devel", "opus", "libopus-devel"},
-    "vpx": {"libvpx-dev", "libvpx-devel", "libvpx"},
+    "vpx": {"libvpx-dev", "libvpx-devel", "libvpx"}, "avcodec": {"libavcodec-dev", "ffmpeg"},
     "vulkan": {"libvulkan1", "vulkan-loader", "vulkan-icd-loader", "mesa-vulkan-drivers", "vulkan-radeon", "vulkan-intel"},
     "vulkaninfo": {"vulkan-tools"}, "zenity": {"zenity"}, "python": {"python3-venv", "python3", "python"},
     "python.h": {"python3-devel"},
@@ -1144,6 +1151,10 @@ def step_packages(a):
         info(f"installed ({manager}): {', '.join(p for p in wanted if p not in other)}")
     elif a.no_packages:
         info(f"not installing (--no-packages); missing: {', '.join(missing)}")
+    elif NOT_ASKED_AGAIN.issuperset(missing) and getattr(a, "no_update", False):   # (the launcher's build after an update)
+        info(f"not installed, and not needed for the build: {', '.join(missing)} (Sephiroth's and Joker's Final Smash movies stay "
+             "black without it: docs/LINUX.md)")
+        missing = []
     elif manager == "rpm-ostree" and not a.host_packages:
         needed = [p for p in missing if p not in OPTIONAL]
         if needed:
@@ -1163,12 +1174,16 @@ def step_packages(a):
             if needed:
                 raise Stop(layer_failed(needed))
             info(f"not added, and not needed for the build: {', '.join(missing)}")
+    elif optional.issuperset(missing) and not a.dry_run and read_only():   # (nothing to stop for)
+        info(f"this system is read-only; not installed, and not needed for the build: {', '.join(missing)}")
     else:
         if not a.dry_run:
             need_writable_system(missing)
         info(f"installing {', '.join(missing)} with {manager}; sudo asks for your password")
         if manager == "apt" and not sudo_run(["apt-get", "update"], a.dry_run):
-            raise Stop("apt-get update failed (see above). Fix that, then run this again.")
+            if not optional.issuperset(missing):
+                raise Stop("apt-get update failed (see above). Fix that, then run this again.")
+            info("apt-get update failed (see above)")
         # (a container's Arch may be months old, and pacman can't install from an old list: brought up to date with it)
         install = ["pacman", "-Syu", "--needed", "--noconfirm"] if manager == "pacman" and in_container() else INSTALL[manager]
         if not sudo_run([*install, *missing], a.dry_run):
@@ -1206,10 +1221,15 @@ def venv_python():
     return os.path.join(VENV, "bin", "python")
 
 
+# A venv is kept for the Python it was made with (lib/python3.14). Its bin/python is a link to the system's: after an update of the
+# system to another version (0.6.5: 3.14 to 3.15) it starts and finds neither the packages nor pip, so nothing can be added: made anew.
+VENV_USABLE = "import sys, importlib.util as u; sys.exit(0 if u.find_spec('pip') or u.find_spec('Cryptodome') and u.find_spec('PIL') else 1)"
+
+
 def step_python(a):
     step("[4/8] Python")
     py = venv_python()
-    if not os.path.isfile(py) or subprocess.run([py, "-c", "import sys"], capture_output=True).returncode:
+    if not os.path.isfile(py) or subprocess.run([py, "-c", VENV_USABLE], capture_output=True).returncode:
         if a.dry_run:
             would(f"make a Python of OpenSmash's own in {os.path.relpath(VENV, ROOT)}, with requirements.txt and Pillow")
             return
@@ -1387,6 +1407,12 @@ def ask(label, default, interactive):
     return os.path.expanduser(answer) if answer else default
 
 
+def need_folder(key):
+    """The line the launcher reads (tools/build_game.py need_folder): the update stops for want of this folder, and it asks for it."""
+    if key in ("game", "keys"):
+        print(f"__OPENSMASH_NEED_FOLDER__ {key}", flush=True)
+
+
 def ask_folder(label, value, check, interactive):
     """A folder that passes `check` ((ok, text)), asked until it does (or given and checked once).
     None when there is none and that will do (the firmware: "none" is none too)."""
@@ -1403,6 +1429,7 @@ def ask_folder(label, value, check, interactive):
             return None
         if not interactive:
             why = text.removeprefix("Problem: ").rstrip(".")
+            need_folder(label)
             raise Stop(f"The {label} folder cannot be used: {why}. "
                        f"Name it with --{label} (see bash install-opensmash.sh --help), or choose it in the launcher.")
         value = ask(f"{label.capitalize()} folder", value, True)

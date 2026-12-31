@@ -94,7 +94,7 @@ extern u64 gfx_stat_clears, gfx_stat_presented, gfx_stat_blits;   /* (gpu_d3d11.
     X(GetPhysicalDeviceFormatProperties) X(EnumerateDeviceExtensionProperties) X(CreateDevice) X(GetDeviceProcAddr) \
     X_WIN32(X) X(DestroySurfaceKHR) X(GetPhysicalDeviceSurfaceSupportKHR) \
     X(GetPhysicalDeviceSurfaceCapabilitiesKHR) X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR) \
-    X(GetPhysicalDeviceFeatures2)
+    X(GetPhysicalDeviceFeatures2) X(GetPhysicalDeviceProperties2)
 #define VK_DEVICE_FUNCS(X) X(GetDeviceQueue) X(DeviceWaitIdle) X(QueueSubmit) X(QueueWaitIdle) \
     X(CreateCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) X(ResetCommandBuffer) \
     X(CreateFence) X(WaitForFences) X(ResetFences) X(CreateSemaphore) X(DestroySemaphore) \
@@ -196,7 +196,24 @@ static int memory_type_but(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPr
     }
     return -1;
 }
-static int memory_type(uint32_t bits, VkMemoryPropertyFlags want) { return memory_type_but(bits, want, 0); }
+/* The part of a card's memory the CPU sees, where that is a small window and not all of it (no Resizable BAR: 256 MB, the desktop's
+ * pictures in it too). */
+static int memory_window(int type) {
+    return (memory_props.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+           memory_props.memoryHeaps[memory_props.memoryTypes[type].heapIndex].size < (2ull << 30);
+}
+/* (0.6.6: an RTX 4060 with Linux's free driver, NVK, which lists that window before the system's memory and gives more of it than fits:
+ * Arena closed with a bus error at the first byte written.) Memory asked for only as visible to the CPU is taken from the window when
+ * there is no other. NVIDIA's and AMD's own drivers list the system's memory first, Apple's and integrated graphics have one memory:
+ * the same type as before there. SSBU_VK_WINDOW=1: the first one listed, whatever it is. */
+static int memory_type(uint32_t bits, VkMemoryPropertyFlags want) {
+    static int any = -1;
+    if (any < 0) { const char *e = getenv("SSBU_VK_WINDOW"); any = e && *e == '1'; }
+    int type = memory_type_but(bits, want, 0);
+    if (any || type < 0 || !(want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) || (want & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) || !memory_window(type)) return type;
+    int system = memory_type_but(bits, want, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    return system >= 0 ? system : type;
+}
 
 #define CHUNK_SIZE (64ull << 20)
 typedef struct Range { VkDeviceSize off, size; } Range;
@@ -808,6 +825,9 @@ static int block_make(Block *b, VkDeviceSize bs) {
     if (sysmem < 0) sysmem = sysmem_env && *sysmem_env ? atoi(sysmem_env) != 0 : limits_vendor == 0x1002;
     VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     int local = sysmem ? -1 : memory_type(mr.memoryTypeBits, host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    /* (NVK gives more of a small window than fits, and the first write past it closes the game, where NVIDIA's own driver refuses and the
+     * system's memory is taken instead, below. SSBU_VK_SYSMEM=0: the window all the same) */
+    if (local >= 0 && !(sysmem_env && *sysmem_env) && strstr(card, "(NVK") && memory_window(local)) local = -1;
     /* (system memory: a type that is not the card's, though a card's host-visible type may be listed first) */
     int type = memory_type_but(mr.memoryTypeBits, host, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (type < 0) type = memory_type(mr.memoryTypeBits, host);   /* (one memory for both: integrated graphics) */
@@ -10872,7 +10892,16 @@ static const GfxBackend *start_backend(char *why, size_t size, int automatic) {
     /* AMD: Direct3D's f32tof16 written out in the SPIR-V (glslang's PackHalf2x16 gave NaNs there: stages black, #353),
      * under SPIR-V names of its own; SSBU_EXACT_F16=0 / 1 decides for any card. Said to the shader preparation this
      * start may run (shader_aot.py's shaderaot reads the same variable), so it makes the files this start reads. */
-    shader_set_exact_f16(limits_vendor == 0x1002);
+    int exact = limits_vendor == 0x1002;
+#ifdef __linux__
+    if (exact && props.apiVersion >= VK_API_VERSION_1_2) {   /* (Mesa's RADV gives no NaN there: the card's own instruction, faster) */
+        VkPhysicalDeviceDriverProperties driver = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+        vkGetPhysicalDeviceProperties2(physical, &p2);
+        exact = driver.driverID != VK_DRIVER_ID_MESA_RADV;
+    }
+#endif
+    shader_set_exact_f16(exact);
     if (shader_exact_f16() && use_glslang()) {
 #ifdef _WIN32
         SetEnvironmentVariableA("SSBU_EXACT_F16", "1");   /* (Linux: prep_run says it) */

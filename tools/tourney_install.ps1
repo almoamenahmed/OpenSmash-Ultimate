@@ -484,8 +484,9 @@ function Install([string]$root) {
         $why = "the check ended with code $($said[0])"
         if ($said[0] -eq 4) { $why = ('this tourney build was made for another OpenSmash version (its game library refused it). ' + "Update OpenSmash in its launcher (this tourney needs $(if ($version) { $version } else { 'the newest' }) on the newest OpenSmash), let it finish, close it, then run Update Tourney.bat again") }
         if ($said[0] -eq -1) { $why = $said[1] } elseif ($said[1]) { Say $said[1] }
+        if ($said[0] -eq 4) { $script:InstallCode = 4 }   # (update.ps1 and the game tell "update OpenSmash first")
         throw ("Tourney mode was NOT installed: $why. $backAs " +
-               "Wait for a tourney zip made for your OpenSmash version, or ask the organizer.")
+               "If your OpenSmash is older than this tourney's, update OpenSmash in its launcher first; if newer, wait for a new tourney zip.")
     }
     if (Test-Path -LiteralPath $last) { Remove-Item -LiteralPath $last -Recurse -Force }
     Keep-Zip $root
@@ -643,5 +644,6 @@ try {
 } catch {
     Say ''
     Say $_.Exception.Message
+    if ($script:InstallCode -eq 4) { exit 4 }
     exit 1
 }

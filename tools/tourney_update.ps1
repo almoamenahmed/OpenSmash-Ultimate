@@ -216,6 +216,11 @@ function Invoke-TourneyUpdate {
             Write-Host 'Already up to date: nothing to install.'
         } else {
             $rc = Run-Install $inst $(if ($Live) { @('-Folder', $root, '-Live') } else { @('-Folder', $root) })
+            if ($rc -eq 4) {
+                $script:UpdateCode = 4
+                throw ('This tourney version needs a newer OpenSmash. Open the OpenSmash launcher, let it update and finish its ' +
+                       'build, close the game, then run Update Tourney (the desktop shortcut). Nothing else was changed.')
+            }
             if ($rc -ne 0) { throw 'The install did not finish (see above). Nothing else was changed.' }
         }
 
@@ -243,7 +248,7 @@ function Invoke-TourneyUpdate {
     } catch {
         Write-Host ''
         Write-Host $_.Exception.Message
-        $code = 1
+        $code = if ($script:UpdateCode -eq 4) { 4 } else { 1 }
     } finally {
         if ($work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
         if ($lock) { try { $lock.ReleaseMutex() } catch { }; $lock.Dispose() }

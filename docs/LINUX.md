@@ -235,7 +235,7 @@ The installer's steps:
 | :--- | :--- |
 | 1. Update | Gets the newest OpenSmash from GitHub. Your game files, settings, save and build stay. |
 | 2. This PC | Checks the processor, the memory and the free space. |
-| 3. Packages | Installs clang, lld, bison, flex, SDL2, libopus, libvpx, the Vulkan loader and zenity from your distribution. |
+| 3. Packages | Installs clang, lld, bison, flex, SDL2, libopus, libvpx, the Vulkan loader and zenity from your distribution; on Ubuntu, Debian and Arch also FFmpeg's libavcodec, for the H.264 movies. |
 | 4. Python | Makes a Python of OpenSmash's own in `deps/venv`, with the packages the tools use. |
 | 5. DXVK and vkd3d | Downloads DXVK 3.1.1, vkd3d 2.1 and their headers into `deps/linux-toolchain`, each checked against its SHA-256. |
 | 6. Your files | Asks for the three folders and the online name. |
@@ -532,6 +532,7 @@ log names each pad as it connects, with its type and GUID.
 | `pacing = clock` (default) | A steady 60 frames a second. DXVK presents each frame the moment it's ready; a compositing desktop shows it at its next refresh, and full screen without one may tear. To prevent that, start the game with `DXVK_CONFIG="dxgi.tearFree = True" ./run.sh`. |
 | `pacing = vrr` | The same clock, for FreeSync / G-Sync monitors with VRR turned on in the desktop or the driver. Best with `window = fullscreen`. |
 | `pacing = display` | Follows the monitor's refreshes on Windows; on Linux, it's the clock. |
+| `frame_rate`, `motion` | As on Windows: `120` or `240` frames a second in offline fights, with the game's logic at 60. Menus, movies and online matches run at 60. |
 | `latency`, `hide_cursor` | As on Windows: 1–3 frames the GPU may work ahead, and hiding the idle mouse pointer. |
 | `render_scale` | As on Windows: draws the picture this many times bigger than 1920 × 1080 (`0.5`–`4`, or `auto` to match the screen at start). On a software Vulkan driver such as llvmpipe, keep `1`. |
 | `renderer` | As on Windows: `auto` (default) draws with Vulkan, and with Direct3D 11 through DXVK where Vulkan cannot start or stopped the game in its first seconds twice in a row. `vulkan` or `direct3d11` asks for that one. |
@@ -610,6 +611,7 @@ back.
 | *Some libraries the game needs are not installed* | Run `bash install-deps.sh`. |
 | *`SDL.h` file not found*, or another `.h` file, while building | The package is installed without its header files (SteamOS does this). Run `bash install-opensmash.sh` again: it puts them back. |
 | A black window, or `cannot create the window` / DXVK errors in the log | Run `vulkaninfo --summary`. If it lists no device, install `mesa-vulkan-drivers`. |
+| Sephiroth's or Joker's Final Smash movie is black, with sound | The movie is H.264, and FFmpeg's libavcodec plays it. The log's `[nvdec] H.264:` line says what is missing. Install its development package (Debian, Ubuntu: `libavcodec-dev`; Arch: `ffmpeg`), delete `build-linux/rt/gpu_h264.o` and build again. Fedora's and openSUSE's own packages were not tested. |
 | No sound | SDL uses PulseAudio or PipeWire. Check the log for `[audio]` lines. |
 | A crash | It writes `reports/crash_<date>_<time>.txt`: the guest function and host frames (`*** host exception`), also at the end of the log. Send it with `build/play.log`. When the port stops the game itself (something it can't do yet), it writes `reports/stopped_*.txt`. |
 | A freeze (no new picture for 15 seconds; `SSBU_FREEZE_CONFIRM=0`: 5 seconds, as before) | It writes `reports/freeze_*.txt`, again at 30 and 120 seconds: every thread's stack and who holds the renderer's locks. `SSBU_WATCHDOG=0` turns that off. Windows also writes minidumps; Linux doesn't, so a core dump, if your system keeps them, is the closest thing. |
