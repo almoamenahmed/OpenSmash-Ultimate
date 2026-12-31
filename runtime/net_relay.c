@@ -1838,6 +1838,26 @@ int net_room_members(u32 *out, int max) {
     return n;
 }
 
+/* (tourney v16, the ready list) A private room's members as net_room_members, each with its name (the relay's: each
+ * player's online name), lowest address first; 0 in a lobby or until joined. */
+int net_room_member_names(u32 *ips, char (*names)[NAME_LEN + 1], int max) {
+    start();
+    if (!joined || lobby || max <= 0) return 0;
+    u32 ip[ROOM_MEMBERS]; char nm[ROOM_MEMBERS][NAME_LEN + 1];
+    int n = 0;
+    AcquireSRWLockShared(&members_lock);
+    for (int i = 0; i < member_count && n < ROOM_MEMBERS; i++, n++) { ip[n] = member_ips[i]; memcpy(nm[n], member_names[i], NAME_LEN + 1); }
+    ReleaseSRWLockShared(&members_lock);
+    for (int i = 1; i < n; i++)   /* (lowest address first, as net_room_members) */
+        for (int j = i; j > 0 && ip[j] < ip[j - 1]; j--) {
+            u32 x = ip[j]; ip[j] = ip[j - 1]; ip[j - 1] = x;
+            char t[NAME_LEN + 1]; memcpy(t, nm[j], sizeof t); memcpy(nm[j], nm[j - 1], sizeof t); memcpy(nm[j - 1], t, sizeof t);
+        }
+    if (n > max) n = max;
+    for (int i = 0; i < n; i++) { ips[i] = ip[i]; memcpy(names[i], nm[i], NAME_LEN + 1); }
+    return n;
+}
+
 /* (ICMP "port unreachable" would otherwise make a UDP socket's next receive fail; Linux reports
  * that only for connected sockets) */
 #ifdef _WIN32

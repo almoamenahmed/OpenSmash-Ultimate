@@ -160,6 +160,14 @@ void nex_stream_packet(NexServer *s, uint32_t ip, uint16_t port, uint16_t sport,
 /* a datagram to the server's address (to_ip: NEX_HOST) or nncs2's (NEX_NAT_SECOND) */
 void nex_datagram(NexServer *s, uint32_t ip, uint16_t port, uint16_t dport, uint32_t to_ip, const uint8_t *data, size_t n);
 void nex_server_tick(NexServer *s, double now);
+/* (tourney v16, the ready list; hle_online.c, under its lock) The relay room's members, each second: a bracket starts
+ * once every member not in a running tourney joined (2 or more), else SSBU_T201_FILL_SECONDS after its first join. */
+void nex_t201_room(NexServer *s, const uint32_t *ips, int n);
+void nex_t201_start_now(NexServer *s);   /* (the organizer's key: every waiting room of 2 or more starts at the next tick) */
+/* The waiting rooms' players in all (0: none filling), and for each of ips (the room, as nex_t201_room) flags[i]:
+ * 1 joined, 2 in a running tourney; *expected members not 2, *joined of those joined, *fallback_in seconds to the
+ * earliest fill timer (-1 none). */
+int nex_t201_wait(NexServer *s, const uint32_t *ips, int n, uint8_t *flags, int *expected, int *joined, double *fallback_in);
 /* (part B) something that happened elsewhere, for local players: a NEX request to pid */
 void nex_server_remote_call(NexServer *s, uint64_t pid, uint32_t protocol, uint32_t method, const uint8_t *body, size_t n);
 /* (part B) a matchmaking notification (14/1) for pid, if it is a player of this server */

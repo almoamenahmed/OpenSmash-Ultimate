@@ -625,6 +625,8 @@ function Start-Server([string]$root) {
     Say ''
     Say "Starting the game as the tourney server, room `"$room`" at $relay (log: build\tourney_server.log)."
     Say 'In the game: Online > Tourney once everyone has joined the room. Keep this game open for the whole tourney.'
+    Say 'It starts when everyone in the room has opened Online > Tourney (a list at the top right shows who is missing),'
+    Say 'or at once with F12 in this game, or 10 minutes after the first join.'
 }
 
 try {

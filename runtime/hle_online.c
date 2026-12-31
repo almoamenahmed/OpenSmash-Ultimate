@@ -82,8 +82,13 @@ __attribute__((constructor(101))) static void tourney_server_defaults(void) {
     if (!v || !*v || !strcmp(v, "0")) return;
     static const char *const vars[][2] = {{"SSBU_NEX_SERVE", "1"}, {"SSBU_T201", "bracket"}, {"SSBU_TOURNEY_EVENTS", "3"},
                                           {"SSBU_TOURNEY_RULES", "1"}, {"SSBU_T201_SEED", "shuffle"}, {"SSBU_TOURNEY_DATES", "near"},
-                                          {"SSBU_T201_FILL_SECONDS", "60"}, {"SSBU_T201_PLAYERS", "16"}};
+                                          {"SSBU_T201_FILL_SECONDS", "600"}, {"SSBU_T201_PLAYERS", "16"}};
     char said[512] = "";
+    {   /* (v16: 10 minutes, as the ready list starts it once everyone joined; a game that Hosts the room itself serves no
+         * relay tunnel, so it has no ready list: the minute as before) */
+        const char *h = getenv("SSBU_NET_HOST");
+        if (h && *h && strcmp(h, "0")) env_default("SSBU_T201_FILL_SECONDS", "60", said, sizeof said);
+    }
     for (size_t i = 0; i < sizeof vars / sizeof *vars; i++) env_default(vars[i][0], vars[i][1], said, sizeof said);
     /* (no stage list: the game did not follow one - Green Greens came off a list without it, 2026-12-20; each game
      * sets the stage itself instead, hle_rb_core.c tourney_stage_force) */
@@ -311,7 +316,7 @@ HLE(_ZN2nn6crypto16GenerateSha1HashEPvmPKvm) {   /* (void *hash, u64 hash size, 
 #define TUN_CONNS 64             /* streams at once (two a game: 60000 and 60001; 64 for a 16-player room, 2026-12-29) */
 #define TUN_SERVERS 8
 #define TUN_RESETS_PER_S 20      /* RESETs to strangers' packets (a peer that lost its stream keeps sending) */
-enum { TT_ANNOUNCE = 1, TT_OPEN, TT_OPENED, TT_SEG, TT_ACK, TT_FIN, TT_RESET, TT_DGRAM, TT_DGRAM_BACK };
+enum { TT_ANNOUNCE = 1, TT_OPEN, TT_OPENED, TT_SEG, TT_ACK, TT_FIN, TT_RESET, TT_DGRAM, TT_DGRAM_BACK, TT_ROSTER };   /* (TT_ROSTER: v16's ready list, roster_take) */
 enum { TC_FREE, TC_OPENING, TC_ACCEPTING, TC_OPEN };
 enum { TE_OPENED = 1, TE_ACCEPT, TE_DATA, TE_EOF, TE_END };
 
@@ -1431,10 +1436,123 @@ static u32 tunnel_cid(void) {
     return (u32)r ^ (u32)InterlockedIncrement(&count) * 2654435761u ^ (u32)GetTickCount64();
 }
 
+/* ---- (tourney v16) the ready list: who in the room has joined the tourney's waiting room ----------------------------
+ * The server game (tunnel_members, each second, under nex_lock) sends every member TT_ROSTER: {'T', TT_ROSTER, 1 (its
+ * version), u8 players waiting (0: no waiting room: the box goes), u8 expected, u8 joined, u16 seconds to the fill timer
+ * (0xffff none), u8 n, n x {u32 member's address, u8 flags: 1 joined, 2 in a running tourney}}. Each game keeps the last
+ * (its own too, on the server) and the overlay draws it at the top right (online_tourney_wait_text). An older build
+ * drops the type (tun_on_packet takes TT_OPEN .. TT_RESET only). */
+#define ROSTER_MAX 64
+#define ROSTER_FRESH_MS 3500
+static SRWLOCK roster_lock = SRWLOCK_INIT;
+static struct { u64 at; int waiting, expected, joined, fallback, n, server; u32 ip[ROSTER_MAX]; u8 fl[ROSTER_MAX]; } roster;
+static void roster_take(const u8 *p, u32 len, int server) {
+    if (len < 10 || p[2] != 1) return;
+    int n = p[9];
+    if (n > ROSTER_MAX || 10 + 5u * (u32)n > len) return;
+    AcquireSRWLockExclusive(&roster_lock);
+    roster.at = GetTickCount64();
+    roster.waiting = p[3]; roster.expected = p[4]; roster.joined = p[5]; roster.fallback = p[6] << 8 | p[7]; roster.server = server;
+    roster.n = n;
+    for (int i = 0; i < n; i++) { roster.ip[i] = tun_get32(p + 10 + 5 * i); roster.fl[i] = p[14 + 5 * i]; }
+    ReleaseSRWLockExclusive(&roster_lock);
+}
+static volatile LONG roster_key;   /* (the organizer's F12, roster_keys) */
+int gfx_window_focused(void);   /* (gpu_window.c, linux/window.c, macos/window.m) */
+void menu_toast_for(const char *text, unsigned ms);   /* (gpu_menu.c) */
+static DWORD WINAPI roster_keys(LPVOID arg) {   /* (the server game only: F12 in its window starts the waiting rooms) */
+    (void)arg;
+    int was = 0;
+    for (;;) {
+        Sleep(40);
+        int down = gfx_window_focused() && (GetAsyncKeyState(VK_F12) & 0x8000) != 0;
+        if (down && !was) InterlockedExchange(&roster_key, 1);
+        was = down;
+    }
+    return 0;
+}
+static void roster_send(NexServer *ns, const u32 *m, int n) {   /* (tunnel_members: under nex_lock) */
+    static LONG keys;
+    if (!InterlockedExchange(&keys, 1)) { HANDLE h = CreateThread(NULL, 0, roster_keys, NULL, 0, NULL); if (h) CloseHandle(h); }
+    u8 b[10 + 5 * ROSTER_MAX], fl[ROSTER_MAX] = {0};
+    if (n > ROSTER_MAX) n = ROSTER_MAX;
+    int expected = 0, joined = 0, waiting = 0;
+    double fallback = -1;
+    if (ns) {
+        if (n > 0) nex_t201_room(ns, m, n);
+        waiting = nex_t201_wait(ns, m, n, fl, &expected, &joined, &fallback);
+        if (InterlockedExchange(&roster_key, 0)) {
+            if (waiting) { nex_t201_start_now(ns); menu_toast_for("Starting the tourney now (F12)", 4000); }
+            fprintf(stderr, "[online] tourney: the organizer's F12: %s\n", waiting ? "the waiting room starts now" : "no waiting room (nothing done)");
+        }
+    }
+    int k = waiting ? n : 0;
+    b[0] = 'T'; b[1] = TT_ROSTER; b[2] = 1;
+    b[3] = (u8)(waiting > 255 ? 255 : waiting); b[4] = (u8)(expected > 255 ? 255 : expected); b[5] = (u8)(joined > 255 ? 255 : joined);
+    unsigned f = fallback < 0 ? 0xffffu : fallback > 0xfffe ? 0xfffeu : (unsigned)(fallback + 0.999);
+    b[6] = (u8)(f >> 8); b[7] = (u8)f; b[8] = 0; b[9] = (u8)k;
+    for (int i = 0; i < k; i++) {
+        u32 a = m[i];
+        b[10 + 5 * i] = (u8)(a >> 24); b[11 + 5 * i] = (u8)(a >> 16); b[12 + 5 * i] = (u8)(a >> 8); b[13 + 5 * i] = (u8)a; b[14 + 5 * i] = fl[i];
+    }
+    u32 len = 10 + 5u * (u32)k, me = net_local_ip();
+    roster_take(b, len, 1);   /* (this game's own box) */
+    net_send(me, NET_NEX_PORT, NET_BROADCAST, NET_NEX_PORT, b, len);
+}
+/* (net.h) the box's text: "Tourney: 6 / 8 ready", who the room still waits for, and when it starts */
+int online_tourney_wait_text(char *out, size_t cap) {
+    if (!out || cap < 64) return 0;
+    AcquireSRWLockShared(&roster_lock);
+    u64 at = roster.at;
+    int waiting = roster.waiting, expected = roster.expected, joined = roster.joined, fallback = roster.fallback, n = roster.n, server = roster.server;
+    u32 ip[ROSTER_MAX]; u8 fl[ROSTER_MAX];
+    memcpy(ip, roster.ip, sizeof ip); memcpy(fl, roster.fl, sizeof fl);
+    ReleaseSRWLockShared(&roster_lock);
+    if (!at || GetTickCount64() - at > ROSTER_FRESH_MS || !waiting) return 0;
+    u32 me = net_local_ip();
+    for (int i = 0; i < n; i++) if (ip[i] == me && fl[i] == 2) return 0;   /* (playing in a running tourney: not its box) */
+    u32 mip[ROSTER_MAX]; char names[ROSTER_MAX][33];
+    int mn = net_room_member_names(mip, names, ROSTER_MAX);
+    size_t len = 0;
+    if (expected >= 2) len += (size_t)snprintf(out + len, cap - len, "Tourney: %d / %d ready", joined, expected);
+    else len += (size_t)snprintf(out + len, cap - len, "Tourney: %d waiting", waiting);
+    for (int i = 0, other = 0; i < n && len < cap - 64; i++) {   /* (in another event's waiting room: not counted) */
+        if (fl[i] != 3) continue;
+        const char *who = "?";
+        if (ip[i] == me) who = "you";
+        else for (int j = 0; j < mn; j++) if (mip[j] == ip[i] && names[j][0]) { who = names[j]; break; }
+        len += (size_t)snprintf(out + len, cap - len, other++ ? ", %s" : "\nOther event (pick the same): %s", who);
+    }
+    int listed = 0, more = 0, col = 0;
+    for (int i = 0; i < n && len < cap - 48; i++) {
+        if (fl[i]) continue;
+        const char *who = "?";
+        if (ip[i] == me) who = "you";
+        else for (int j = 0; j < mn; j++) if (mip[j] == ip[i] && names[j][0]) { who = names[j]; break; }
+        if (listed >= 8) { more++; continue; }
+        size_t w = strlen(who);
+        if (!listed) { len += (size_t)snprintf(out + len, cap - len, "\nWaiting for: %s", who); col = 13 + (int)w; }
+        else if (col + 2 + (int)w > 34) { len += (size_t)snprintf(out + len, cap - len, ",\n  %s", who); col = 2 + (int)w; }
+        else { len += (size_t)snprintf(out + len, cap - len, ", %s", who); col += 2 + (int)w; }
+        listed++;
+    }
+    if (more && len < cap - 24) len += (size_t)snprintf(out + len, cap - len, " +%d more", more);
+    int others = 0;
+    for (int i = 0; i < n; i++) others += fl[i] == 3;
+    if (!listed && !others && expected >= 2 && joined >= expected && len < cap - 32) len += (size_t)snprintf(out + len, cap - len, "\nEveryone's in: starting");
+    if (server && len < cap - 24) len += (size_t)snprintf(out + len, cap - len, "\nF12: start now");
+    if (fallback != 0xffff && len < cap - 32) snprintf(out + len, cap - len, "\nStarts anyway in %d:%02d", fallback / 60, fallback % 60);
+    return 1;
+}
+
 /* (serving, the thread, under nex_lock) One packet from a member. */
 static void tunnel_packet(NexServer *ns, const TunPacket *q, u64 now) {
     const u8 *p = q->data;
     if (q->len < 3 || p[0] != 'T' || !q->src) return;
+    if (p[1] == TT_ROSTER) {   /* (v16: any mode, the server game's ready list; not its own: roster_send keeps that) */
+        if (q->src != net_local_ip()) roster_take(p, q->len, 0);
+        return;
+    }
     if (tunnel_mode == TUN_MODE_SERVER && p[1] == TT_DGRAM) {   /* (mirrors online_nex_datagram) */
         if (q->len < 10 || !ns || q->src == net_local_ip()) return;
         u32 dst = tun_get32(p + 2), server = online_ip();
@@ -1569,6 +1687,7 @@ static void tunnel_members(void) {
         if (m[i] != me) net_send(me, NET_NEX_PORT, m[i], NET_NEX_PORT, announce, sizeof announce);
     net_send(me, NET_NEX_PORT, NET_BROADCAST, NET_NEX_PORT, announce, sizeof announce);   /* (also to the room: a member
                                                                                          whose MEMBERS was lost) */
+    roster_send(nex_srv, m, n);   /* (v16: the ready list) */
     if (n <= 0) return;   /* (not joined just now: nobody is taken for gone) */
     u32 gone[TUN_CONNS];
     int ngone = 0;

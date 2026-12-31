@@ -197,6 +197,8 @@ void net_rb_send(u32 dst_ip, const void *data, u32 len);   /* dst 0: every playe
 /* This player's room, itself included, lowest address first: a private room's members, or this
  * player and the players of its Local Wireless room in the lobby. 0 until joined. */
 int net_room_members(u32 *out, int max);
+/* (tourney v16) The same with each member's name (32 bytes and a 0): a private room's only, 0 in a lobby. */
+int net_room_member_names(u32 *ips, char (*names)[33], int max);
 
 /* ---- the game server through a plain relay (SSBU_NEX_SERVE=1 as a relay client; the others find it; hle_online.c) --
  * A room member's in-game NEX server reaches the others' games through a tunnel in DATA between the virtual port
@@ -210,6 +212,9 @@ void net_nex_sink(NetNexSink sink, void (*on_start)(void));
  * its private room announced one (once is enough; never on a room's host that does not serve). Cheap: asked on each of
  * the menu scripts' calls. */
 int online_tourney_reachable(void);
+/* (hle_online.c, tourney v16) While a tourney's waiting room is filling: 1 and the ready list's text for the overlay's box
+ * at the top right ("Tourney: 6 / 8 ready", who is still to join, when it starts); 0 nothing to show. Any thread. */
+int online_tourney_wait_text(char *out, size_t n);
 /* The players this game's sockets sent datagrams to lately (hle_net.c notes each one; the lobby's
  * own addresses left out): in the game's Online mode, the players of its match (Pia talks to them
  * straight). Most recent first, those of the last `within_ms` only. */

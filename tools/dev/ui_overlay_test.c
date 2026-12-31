@@ -9,6 +9,7 @@ int menu_blocks_input(void) { return 0; }
 void menu_draw(float w, float h) { (void)w; (void)h; }
 int game_fight_on(void) { return 0; }
 int net_peer_quality(NetPeerQ *out, int max) { (void)out; (void)max; return 0; }
+int online_tourney_wait_text(char *out, size_t n) { (void)out; (void)n; return 0; }
 static int ping_on = 1, ping_fight;   /* (the ping overlay: display.ini net_ping, an online rollback fight of 2 players) */
 int display_net_ping(void) { return ping_on; }
 int rb_net_match_on(void) { return ping_fight; }

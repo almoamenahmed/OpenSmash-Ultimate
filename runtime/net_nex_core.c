@@ -1432,7 +1432,8 @@ typedef struct T201Tourney {
     T201View live; T201Match m[T201_KEYS];
     T201View snap[6];                    /* (the bracket as each round began; [rounds]: after the final) */
 } T201Tourney;
-struct T201 { T201Tourney *list; uint32_t next_tid, next_serial; T201Me me; T201Probe probe; };
+struct T201 { T201Tourney *list; uint32_t next_tid, next_serial; T201Me me; T201Probe probe;
+              uint32_t room[64]; int nroom; double room_at; int start_now;   /* (v16: nex_t201_room, nex_t201_start_now) */ };
 static void t201_probe_start(NexServer *s, uint64_t pid, uint64_t event);
 
 static struct T201 *t201_of(NexServer *s) {
@@ -2120,9 +2121,85 @@ int nex_t201_tag(NexServer *s, uint64_t pid, uint32_t game_mode, uint64_t *tag, 
     if (key) *key = (uint32_t)p->mine;
     return 1;
 }
+/* (tourney v16, the ready list) "Everyone" is the relay room's members (nex_t201_room, each second from hle_online.c),
+ * less those still playing in a running tourney (not out, left or gone: a knocked-out player watching is expected for
+ * the next one). flags[i]: 1 joined the main waiting room (the one with the most players; its secure connection's
+ * address is that member's), 3 joined another one (another event or lobby part: not counted as joined, the box says so),
+ * 2 still playing. Returns the members expected (not 2); *joined: of those, how many joined the main waiting room. */
+#define T201_ROOM_STALE 5.0
+static int t201_room_view(NexServer *s, uint8_t *flags, int *joined) {
+    struct T201 *g = t201_of(s);
+    int expected = 0, in = 0;
+    if (s->now - g->room_at > T201_ROOM_STALE) { if (joined) *joined = 0; return 0; }
+    const T201Tourney *main = NULL;
+    for (T201Tourney *t = g->list; t; t = t->next)
+        if (!t->is_auto && t->phase == T201_FILLING && (!main || t->np > main->np)) main = t;
+    for (int i = 0; i < g->nroom; i++) {
+        uint8_t f = 0;
+        for (T201Tourney *t = g->list; t; t = t->next) {
+            if (t->is_auto || (t->phase != T201_FILLING && t->phase != T201_RUNNING)) continue;
+            for (int k = 0; k < t->np; k++) {
+                const T201Player *p = &t->p[k];
+                if (t->phase == T201_RUNNING && (p->left || p->detached || p->out || p->gone_at > 0)) continue;
+                NexConn *c = nex_by_pid(s, p->pid);
+                if (!c || c->ip != g->room[i]) continue;
+                f |= t->phase == T201_RUNNING ? 2 : t == main ? 1 : 4;
+            }
+        }
+        f = f & 2 ? 2 : f & 1 ? 1 : f & 4 ? 3 : 0;
+        if (flags) flags[i] = f;
+        if (f != 2) { expected++; if (f == 1) in++; }
+    }
+    if (joined) *joined = in;
+    return expected;
+}
+void nex_t201_room(NexServer *s, const uint32_t *ips, int n) {
+    struct T201 *g = t201_of(s);
+    if (n < 0) n = 0;
+    if (n > 64) n = 64;
+    memcpy(g->room, ips, sizeof ips[0] * (size_t)n);
+    g->nroom = n;
+    g->room_at = s->now;
+}
+void nex_t201_start_now(NexServer *s) { t201_of(s)->start_now = 1; }
+int nex_t201_wait(NexServer *s, const uint32_t *ips, int n, uint8_t *flags, int *expected, int *joined, double *fallback_in) {
+    struct T201 *g = s->t201;
+    if (!g) return 0;
+    int filling = 0;
+    double at = 0;
+    for (T201Tourney *t = g->list; t; t = t->next)
+        if (!t->is_auto && t->phase == T201_FILLING && t->np > 0) { filling += t->np; if (t->fill_at > 0 && (at <= 0 || t->fill_at < at)) at = t->fill_at; }
+    if (!filling) return 0;
+    if (n != g->nroom || memcmp(ips, g->room, sizeof ips[0] * (size_t)n)) nex_t201_room(s, ips, n);
+    int j = 0, e = t201_room_view(s, flags, &j);
+    if (expected) *expected = e;
+    if (joined) *joined = j;
+    if (fallback_in) *fallback_in = at > 0 ? at - s->now : -1;
+    return filling;
+}
 void nex_t201_tick(NexServer *s) {
     struct T201 *g = s->t201;
     if (!g) return;
+    {   /* (v16) everyone in the room joined (2 or more), or the organizer's start key: every waiting room starts now */
+        int joined = 0, expected = t201_room_view(s, NULL, &joined);
+        int all = expected >= 2 && joined >= expected, key = g->start_now, any = 0;   /* (all: only the main room has anyone) */
+        g->start_now = 0;
+        if (all || key) {
+            for (T201Tourney *t = g->list, *nx; t; t = nx) {
+                nx = t->next;
+                if (t->is_auto || t->phase != T201_FILLING) continue;
+                if (t->np < 2) {
+                    if (key) nex_log(s, 1, "201 tourney %u: the start key: %d player%s in its waiting room, not started (2 or more)", t->tid, t->np, t->np == 1 ? "" : "s");
+                    continue;
+                }
+                nex_log(s, 1, "201 tourney %u: %s: started with %d player%s", t->tid,
+                        key ? "the organizer's start key" : "everyone in the room joined", t->np, t->np == 1 ? "" : "s");
+                t201_start(s, t);
+                any = 1;
+            }
+            if (key && !any) nex_log(s, 1, "201: the start key: no waiting room to start");
+        }
+    }
     double wait = t201_envf("SSBU_T201_REPORT_WAIT", 12), grace = t201_envf("SSBU_T201_GRACE", 30);
     for (T201Tourney *t = g->list, *nx; t; t = nx) {
         nx = t->next;

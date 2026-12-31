@@ -586,6 +586,7 @@ int MessageBoxW(HWND owner, PCWSTR text, PCWSTR caption, UINT type);
 #define VK_F6 0x75
 #define VK_F7 0x76
 #define VK_F8 0x77
+#define VK_F12 0x7B
 SHORT GetAsyncKeyState(int vk);
 HWND GetForegroundWindow(void);
 

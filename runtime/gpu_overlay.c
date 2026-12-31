@@ -375,6 +375,26 @@ static void badge(float w) {
         text_sized(x + size + 2, y + row * i, size, OVL_RGBA(235, 235, 235, 255), line);
     }
 }
+/* (tourney v16) The tourney's ready list at the top right while its waiting room fills (hle_online.c
+ * online_tourney_wait_text: who in the room has joined Online > Tourney, who is still to). Taken twice a second, drawn
+ * with the frame-rate overlay off too, never in a fight; under the room's ping badge when that is up. */
+static char tw_text[512];
+static int tw_on;
+static int tourney_wanted(void) {
+    static u64 next;
+    u64 t = GetTickCount64();
+    if (t >= next) { next = t + 500; tw_on = online_tourney_wait_text(tw_text, sizeof tw_text); }
+    return tw_on && !game_fight_on();
+}
+static void tourney_box(float w, float top) {
+    float size = 20, pad = 10, widest = ui_text_columns(tw_text) * size / 2;   /* (as text_sized draws: wide characters two) */
+    int lines = 1;
+    for (const char *c = tw_text; *c; c++) lines += *c == '\n';
+    float bw = widest + 2 * pad, bh = lines * size + 2 * pad, x = w - bw - 12, y = top;
+    rect(x, y, bw, bh, OVL_RGBA(0, 0, 0, 170));
+    rect(x, y, bw, 3, OVL_RGBA(120, 200, 255, 255));
+    text_sized(x + pad, y + pad, size, OVL_RGBA(235, 235, 235, 255), tw_text);
+}
 /* The ping in an online rollback fight (net_ping.h has the rules; SSBU Arena's look): each other player's round trip and
  * the input delay in use, by a 2-player fight's stock icons or in a list at the top left. The numbers and their text are
  * taken once a second (rb_net_ping_view; twice while there is none); a frame only makes the quads from that text: nothing is formatted or
@@ -494,13 +514,15 @@ void overlay_present(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11RenderTa
     last = now;
     int menu = menu_visible(), ping = !menu && badge_wanted(), fping = !menu && fight_ping_wanted(), msg = message[0] != 0;
     int tab = !menu && menu_tab_visible();   /* (the NEWS tab on the main menu: the badges stay) */
-    if (!show && !menu && !tab && !ping && !fping && !msg) return;
+    int tw = !menu && tourney_wanted();   /* (v16: the tourney's ready list) */
+    if (!show && !menu && !tab && !ping && !fping && !msg && !tw) return;
     if (!state) state = init(dev) ? 1 : -1;
     if (state < 0) return;
     nverts = 0;
     img.n = img.under = 0;
     if (show && !menu_blocks_input()) hud(detail);   /* (an open menu instead of the overlay) */
     if (ping) badge((float)w);
+    if (tw) tourney_box((float)w, ping ? 12 + 24.0f * badge_n + 12 : 12);
     if (fping) fight_ping((float)w, (float)h);
     if (menu || tab) menu_draw((float)w, (float)h);
     if (msg) message_draw((float)w, (float)h);
@@ -525,10 +547,12 @@ unsigned overlay_quads(unsigned w, unsigned h, int show, const char *detail, con
     int tab = !menu && menu_tab_visible();   /* (the NEWS tab on the main menu: the badges stay) */
     *verts = (const OverlayVertex *)verts_out();
     img.n = img.under = 0;   /* (before the early return: the card is drawn without quads, so a closed one must not linger) */
-    if (!show && !menu && !tab && !ping && !fping && !msg) return 0;
+    int tw = !menu && tourney_wanted();   /* (v16: the tourney's ready list) */
+    if (!show && !menu && !tab && !ping && !fping && !msg && !tw) return 0;
     nverts = 0;
     if (show && !menu_blocks_input()) hud(detail);
     if (ping) badge((float)w);
+    if (tw) tourney_box((float)w, ping ? 12 + 24.0f * badge_n + 12 : 12);
     if (fping) fight_ping((float)w, (float)h);
     if (menu || tab) menu_draw((float)w, (float)h);
     if (msg) message_draw((float)w, (float)h);
