@@ -11,6 +11,10 @@
 #   -Server      (the organizer) the game started as the tourney's server member, in a relay room.
 #   -Folder      the OpenSmash folder (else found: this script's folders, the launcher's project_folder.txt, OpenSmash.exe
 #                running or its shortcuts, common folders, then a folder picker).
+#   -Live        (with -Folder: the game's own update, tools/tourney_update.ps1 -Live) install while the game runs: the
+#                running build\ssbu.exe / SDL3.dll are renamed aside (*.tourney-old, Windows lets a running program's file
+#                be renamed, not replaced) and the new ones put in their place; the game then starts itself again.
+#                The renamed ones are deleted by the next install, once nothing runs them.
 #   -Find        only say the OpenSmash folder found, as a line FOLDER=<dir> (exit 0; none: exit 2), the folder picker
 #                only with -Pick (tools/tourney_update.ps1, the first-time setup).
 #
@@ -26,7 +30,8 @@ param(
     [switch]$Server,
     [string]$Folder,
     [switch]$Find,
-    [switch]$Pick
+    [switch]$Pick,
+    [switch]$Live
 )
 
 $ErrorActionPreference = 'Stop'
@@ -201,8 +206,11 @@ function Restore([string]$build, [string[]]$names, [string]$from = '') {
     foreach ($n in $names) {
         $b = Join-Path $backup $n
         if (-not (Test-Path -LiteralPath $b)) { continue }
+        $dst = Join-Path $build $n
+        # (-Live: the one there may be the running game's - left when it is the same already, else renamed aside)
+        if ($Live -and (Test-Path -LiteralPath $dst) -and (Sha $dst) -eq (Sha $b)) { continue }
         for ($i = 0; ; $i++) {
-            try { Copy-Item -LiteralPath $b -Destination (Join-Path $build $n) -Force; break }
+            try { Put-File $b $dst; break }
             catch { if ($i -ge 20) { throw }; Start-Sleep -Milliseconds 500 }
         }
     }
@@ -340,6 +348,28 @@ function Keep-Zip([string]$root) {
     } catch { Say "(the tourney files could not be kept in ${keep}: $($_.Exception.Message))" }
 }
 
+# (-Live) $src copied in beside $dst first, then $dst (it may be running) renamed aside and the copy renamed into its
+# place: build\ssbu.exe is missing only between two renames, should the update be cut short. Else a plain copy.
+function Put-File([string]$src, [string]$dst) {
+    if (-not $Live -or -not (Test-Path -LiteralPath $dst)) { Copy-Item -LiteralPath $src -Destination $dst -Force; return }
+    $new = "$dst.tourney-new"
+    Copy-Item -LiteralPath $src -Destination $new -Force
+    $aside = "$dst.tourney-old"
+    if (Test-Path -LiteralPath $aside) {
+        try { Remove-Item -LiteralPath $aside -Force } catch { $aside = "$dst.tourney-old-$([DateTime]::Now.Ticks)" }
+    }
+    Move-Item -LiteralPath $dst -Destination $aside -Force
+    try { Move-Item -LiteralPath $new -Destination $dst -Force }
+    catch { try { Move-Item -LiteralPath $aside -Destination $dst -Force } catch { }; throw }
+}
+
+# (the files -Live renamed aside, once no game runs them: left when still in use)
+function Remove-Aside([string]$build) {
+    foreach ($f in @(Get-ChildItem -LiteralPath $build -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*.tourney-old*' -or $_.Name -like '*.tourney-new' })) {
+        try { Remove-Item -LiteralPath $f.FullName -Force } catch { }
+    }
+}
+
 function Install([string]$root) {
     $build = Join-Path $root 'build'
     $exe = Join-Path $build 'ssbu.exe'
@@ -348,7 +378,8 @@ function Install([string]$root) {
         throw ("This OpenSmash has no build\ssbu_game.dll: its game is compiled into ssbu.exe (a git or source install), " +
                "so the tourney files cannot be dropped in. Reinstall with the OpenSmash launcher (OpenSmash.exe), or ask the organizer.")
     }
-    if (Game-Running) { throw 'The game (ssbu.exe) is running: close it, then run this again.' }
+    if (-not $Live -and (Game-Running)) { throw 'The game (ssbu.exe) is running: close it, then run this again.' }
+    Remove-Aside $build
     $isa = 'avx2'
     $isaFile = Join-Path $build 'isa.txt'
     if (Test-Path -LiteralPath $isaFile) {
@@ -433,7 +464,7 @@ function Install([string]$root) {
             $src = Join-Path $payload $n
             if (-not (Test-Path -LiteralPath $src)) { continue }
             $dst = Join-Path $build $n
-            Copy-Item -LiteralPath $src -Destination $dst -Force
+            Put-File $src $dst
             try { Unblock-File -LiteralPath $dst } catch { }   # (downloaded: no "from the internet" mark on the game's files)
             (Get-Item -LiteralPath $dst).LastWriteTime = $date
         }
@@ -467,9 +498,46 @@ function Install([string]$root) {
             try { Unblock-File -LiteralPath $dst } catch { }
         } catch { Say "(Update Tourney.bat could not be put in ${root}: $($_.Exception.Message))" }
     }
+    Make-Shortcut $root
     Say ''
     Say "Tourney mode installed ($version, $isa). Start OpenSmash as usual, join the room, then Online > Tourney."
-    Say "Next update: double-click ""Update Tourney.bat"" in $root."
+    Say 'Updates install by themselves when the game starts (it then restarts once). Or: the Update Tourney shortcut on the desktop.'
+}
+
+# (v13) "Update Tourney" on the desktop: <root>\Update Tourney.bat, the launcher's icon. Not named *Smash* (-Find takes
+# those for OpenSmash's own). Made again each install (the folder may have moved); env TOURNEY_NO_SHORTCUT=1: none.
+function Shortcut-Path {
+    $d = [Environment]::GetFolderPath('DesktopDirectory')
+    if (-not $d -or -not (Test-Path -LiteralPath $d)) { return $null }
+    return (Join-Path $d 'Update Tourney.lnk')
+}
+function Make-Shortcut([string]$root) {
+    if ($env:TOURNEY_NO_SHORTCUT -eq '1') { return }
+    $bat = Join-Path $root 'Update Tourney.bat'
+    $lnk = Shortcut-Path
+    if (-not $lnk -or -not (Test-Path -LiteralPath $bat)) { return }
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $s = $shell.CreateShortcut($lnk)
+        $s.TargetPath = $bat
+        $s.WorkingDirectory = $root
+        $s.Description = 'Update OpenSmash tourney mode to the newest release'
+        $icon = Join-Path $root 'OpenSmash.exe'
+        if (Test-Path -LiteralPath $icon) { $s.IconLocation = "$icon,0" }
+        $s.Save()
+        Say "Desktop shortcut: Update Tourney (runs Update Tourney.bat in $root)."
+    } catch { Say "(the desktop shortcut could not be made: $($_.Exception.Message))" }
+}
+function Remove-Shortcut([string]$root) {
+    $lnk = Shortcut-Path
+    if (-not $lnk -or -not (Test-Path -LiteralPath $lnk)) { return }
+    try {
+        $t = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk).TargetPath
+        if ($t -and ([IO.Path]::GetFullPath($t)) -eq ([IO.Path]::GetFullPath((Join-Path $root 'Update Tourney.bat')))) {
+            Remove-Item -LiteralPath $lnk -Force
+            Say 'The Update Tourney desktop shortcut is removed.'
+        }
+    } catch { }
 }
 
 function Uninstall-Tourney([string]$root) {
@@ -492,6 +560,8 @@ function Uninstall-Tourney([string]$root) {
         Say 'The game is no longer the tourney one (an OpenSmash update put its own back): it is left as it is.'
     }
     if (Test-Path -LiteralPath $mark) { Remove-Item -LiteralPath $mark -Force }
+    Remove-Shortcut $root
+    Remove-Aside $build
     Remove-Backup $build
     Say ''
     Say 'Tourney mode uninstalled.'

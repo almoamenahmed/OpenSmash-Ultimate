@@ -1161,10 +1161,18 @@ static void match_follow(void)
  * Updating: the game cannot replace its own running exe, so it starts the zip's updater (<root>\Tourney\tourney\
  * update.ps1, copied to %TEMP% first, as it replaces that folder) in a console of its own, which waits for this game
  * to end, installs the newest tourney and starts the launcher again; then the game quits. SSBU_TOURNEY_UPDATE_CHECK=0:
- * no look-up at all; SSBU_TOURNEY_UPDATE_REPO=<owner>/<repo>: another repository's releases. */
+ * no look-up at all; SSBU_TOURNEY_UPDATE_REPO=<owner>/<repo>: another repository's releases.
+ * v13: the game no longer closes for it. The updater runs hidden with -Live (its output in build\tourney_update.log)
+ * while the game goes on: the zip's install.ps1 renames the running exe aside and puts the new one in its place, and
+ * once it is in the game starts itself again (settings_restart: the launcher follows that, as after the settings'
+ * "Restart now"). A newer one found by the start's look-up is installed so by itself - within the game's first two
+ * minutes and not in Local Wireless, once per release a half hour (build\tourney_auto.txt "<tag> <time>"); the start
+ * again then only when it is in within six minutes and the game is still not in Local Wireless, else from the next
+ * start. SSBU_TOURNEY_UPDATE_AUTO=0: only the message. */
 #define TOURNEY_UPDATE_REPO "almoamenahmed/OpenSmash-Ultimate"
 #ifdef _WIN32
 #include <winhttp.h>
+#include <time.h>
 #pragma comment(lib, "winhttp.lib")
 
 enum { TU_IDLE, TU_CHECKING, TU_DONE, TU_FAILED };
@@ -1173,6 +1181,11 @@ static SRWLOCK tu_lock = SRWLOCK_INIT;
 static char tu_latest[64];       /* the newest tourney's tag (TU_DONE; tu_lock) */
 static char tu_installed[64];    /* build\tourney.txt's version, "" when there is none (read once: tu_lock) */
 static int tu_read;
+static char tu_auto_tag[64];     /* (tu_thread -> menu_frame) a newer one found at the start: installed by itself (tu_lock) */
+static HANDLE tu_job;            /* the -Live updater while it runs (menu thread only) */
+static int tu_job_auto;          /* it was started by itself, not by the button */
+static char tu_job_had[64];      /* the version installed when it started */
+static ULONGLONG tu_restart_at;  /* installed: the game starts itself again then (0: not) */
 
 static int tu_off(void)
 {
@@ -1195,10 +1208,16 @@ static const char *tu_repo(void)
     return slash == 1 && v[0] != '/' && v[strlen(v) - 1] != '/' ? v : TOURNEY_UPDATE_REPO;
 }
 
-/* The installed version (build\tourney.txt's "version" line) into out, "" when the file or the line is not there. */
-static void tu_installed_version(char *out, size_t size)
+/* The installed version (build\tourney.txt's "version" line) into out, "" when the file or the line is not there.
+ * again: read the file anew (an update has run). */
+static void tu_installed_version_again(char *out, size_t size, int again)
 {
     AcquireSRWLockExclusive(&tu_lock);
+    if (again)
+    {
+        tu_read = 0;
+        tu_installed[0] = 0;
+    }
     if (!tu_read)
     {
         tu_read = 1;
@@ -1221,6 +1240,8 @@ static void tu_installed_version(char *out, size_t size)
     snprintf(out, size, "%s", tu_installed);
     ReleaseSRWLockExclusive(&tu_lock);
 }
+
+static void tu_installed_version(char *out, size_t size) { tu_installed_version_again(out, size, 0); }
 
 /* n of "tourney-v<n>", -1 when it is not that */
 static long tu_number(const char *tag)
@@ -1273,6 +1294,41 @@ static int tu_fetch(char *tag, size_t size)
     return ok;
 }
 
+/* The install by itself at the start: on unless SSBU_TOURNEY_UPDATE_AUTO=0, and not for a tag tried in the last 30
+ * minutes (build\tourney_auto.txt "<tag> <time>": one that failed is not tried at every start). */
+static int tu_auto_wanted(const char *tag)
+{
+    const char *v = getenv("SSBU_TOURNEY_UPDATE_AUTO");
+    if (v && v[0] == '0')
+        return 0;
+    char was[64] = "";
+    long long at = 0;
+    FILE *f = fopen("build\\tourney_auto.txt", "rb");
+    if (f)
+    {
+        if (fscanf(f, "%63s %lld", was, &at) < 2)
+            was[0] = 0;
+        fclose(f);
+    }
+    long long now = (long long)time(NULL);
+    if (was[0] && !_stricmp(was, tag) && now - at >= 0 && now - at < 30 * 60)
+    {
+        fprintf(stderr, "[menu] tourney update: %s was tried by itself less than 30 minutes ago: only the message\n", tag);
+        return 0;
+    }
+    return 1;
+}
+
+static void tu_auto_mark(const char *tag)
+{
+    FILE *f = fopen("build\\tourney_auto.txt", "wb");
+    if (f)
+    {
+        fprintf(f, "%s %lld\n", tag, (long long)time(NULL));
+        fclose(f);
+    }
+}
+
 static DWORD WINAPI tu_thread(LPVOID say)
 {
     char tag[64] = "", have[64];
@@ -1291,8 +1347,17 @@ static DWORD WINAPI tu_thread(LPVOID say)
     if (ok && say && a >= 0 && b >= 0 && b > a)
     {
         char t[200];
-        snprintf(t, sizeof t, "Tourney update %s available: Esc > Game > Tourney update", tag);   /* (this thread: no ui_text) */
-        menu_toast_for(t, 10000);
+        if (tu_auto_wanted(tag))
+        {
+            AcquireSRWLockExclusive(&tu_lock);
+            snprintf(tu_auto_tag, sizeof tu_auto_tag, "%s", tag);   /* (menu_frame: tu_frame takes it from here) */
+            ReleaseSRWLockExclusive(&tu_lock);
+        }
+        else
+        {
+            snprintf(t, sizeof t, "Tourney update %s available: Esc > Game > Tourney update", tag);   /* (this thread: no ui_text) */
+            menu_toast_for(t, 10000);
+        }
     }
     return 0;
 }
@@ -1344,10 +1409,15 @@ static void tourney_row(void)
     ReleaseSRWLockExclusive(&tu_lock);
     Row *r = add(R_TOURNEY, K_ACTION, W_NONE, "Tourney update",
                  "Tourney mode's version in this folder (build\\tourney.txt) and the newest one released. A on a newer one: the game "
-                 "closes, a window downloads and installs it, then the launcher starts again. Otherwise A checks again.");
+                 "downloads and installs it while you play (build\\tourney_update.log), then starts itself again. Otherwise A "
+                 "checks again. A newer one found as the game starts installs by itself (SSBU_TOURNEY_UPDATE_AUTO=0: only the message).");
     const char *h = have[0] ? have : ui_text("not installed");
     int st = tu_state;
-    if (tu_off())
+    if (tu_job)
+        snprintf(r->value, sizeof r->value, ui_text("%s (installing the update...)"), h);
+    else if (tu_restart_at)
+        snprintf(r->value, sizeof r->value, ui_text("%s (installed: starting again...)"), h);
+    else if (tu_off())
         snprintf(r->value, sizeof r->value, ui_text("%s (A: update)"), h);
     else if (st == TU_CHECKING)
         snprintf(r->value, sizeof r->value, ui_text("%s (checking...)"), h);
@@ -1369,7 +1439,9 @@ static void tourney_row(void)
 static void tourney_pressed(void)
 {
     int st = tu_state;
-    if (tu_off() || (st == TU_DONE && tu_newer()))
+    if (tu_job || tu_restart_at)
+        menu_toast("The tourney update is being installed: a moment");
+    else if (tu_off() || (st == TU_DONE && tu_newer()))
         confirm = R_TOURNEY;
     else if (st == TU_CHECKING)
         menu_toast("Still checking for a tourney update: a moment");
@@ -1400,8 +1472,60 @@ static int tu_spawn(const wchar_t *cmd)
     return 1;
 }
 
-/* Starts the updater, which waits for this game to end (1: the caller quits the game); 0 and why in msg when it can't. */
-static int tourney_update_run(char *msg, size_t size)
+/* The -Live updater, hidden, its output in build\tourney_update.log; tu_job its process. 1 started. */
+static int tu_spawn_live(const wchar_t *cmd)
+{
+    wchar_t line[4 * MAX_PATH + 256];
+    SECURITY_ATTRIBUTES sa = {sizeof sa, NULL, TRUE};
+    HANDLE log = CreateFileW(L"build\\tourney_update.log", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    STARTUPINFOEXW sx = {{sizeof sx}};
+    PROCESS_INFORMATION pi;
+    sx.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    sx.StartupInfo.hStdInput = nul;
+    sx.StartupInfo.hStdOutput = log;
+    sx.StartupInfo.hStdError = log;
+    _snwprintf(line, sizeof line / sizeof *line - 1, L"%ls", cmd);   /* (CreateProcessW may write to it) */
+    line[sizeof line / sizeof *line - 1] = 0;
+    /* (only these two handles inherited: not the game's sockets and other inheritable handles, which the updater - it
+     *  may outlive the game - would keep open) */
+    HANDLE only[2] = {log, nul};
+    SIZE_T asize = 0;
+    ULONG_PTR abuf[32];   /* (aligned) */
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)abuf;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &asize);
+    int listed = log != INVALID_HANDLE_VALUE && nul != INVALID_HANDLE_VALUE && asize && asize <= sizeof abuf &&
+                 InitializeProcThreadAttributeList(attrs, 1, 0, &asize);
+    if (listed && !UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, only, sizeof only, NULL, NULL))
+    {
+        DeleteProcThreadAttributeList(attrs);
+        listed = 0;
+    }
+    sx.lpAttributeList = listed ? attrs : NULL;
+    DWORD flags = CREATE_NO_WINDOW | (listed ? EXTENDED_STARTUPINFO_PRESENT : 0);
+    int ok = listed &&
+             (CreateProcessW(NULL, line, NULL, NULL, TRUE, flags | CREATE_BREAKAWAY_FROM_JOB, NULL, NULL, &sx.StartupInfo, &pi) ||
+              CreateProcessW(NULL, line, NULL, NULL, TRUE, flags, NULL, NULL, &sx.StartupInfo, &pi));
+    DWORD err = ok ? 0 : GetLastError();
+    if (listed)
+        DeleteProcThreadAttributeList(attrs);
+    if (!ok)
+        fprintf(stderr, "[menu] tourney update: could not start the updater (%lu)\n", err);
+    if (log != INVALID_HANDLE_VALUE)
+        CloseHandle(log);
+    if (nul != INVALID_HANDLE_VALUE)
+        CloseHandle(nul);
+    if (!ok)
+        return 0;
+    CloseHandle(pi.hThread);
+    tu_job = pi.hProcess;
+    return 1;
+}
+
+/* Starts the updater: 2 the -Live one, in the background (tu_frame follows it); 1 an older install's Update Tourney.bat,
+ * which waits for this game to end (the caller quits the game); 0 and why in msg when it can't. */
+static int tourney_update_run(char *msg, size_t size, int automatic)
 {
     wchar_t root[MAX_PATH], q[MAX_PATH + 2], f[MAX_PATH + 64], tmp[MAX_PATH + 64], sys[MAX_PATH], cmd[4 * MAX_PATH + 256];
     DWORD n = GetFullPathNameW(L".", MAX_PATH, root, NULL);   /* (the game runs in the OpenSmash folder: gpu_news.c) */
@@ -1436,16 +1560,23 @@ static int tourney_update_run(char *msg, size_t size)
         const wchar_t *script = f;   /* (the copy in %TEMP%: the update replaces <root>\Tourney; else the one there) */
         if (t && t < MAX_PATH && (wcscat(tmp, L"tourney_update.ps1"), CopyFileW(f, tmp, FALSE)))
             script = tmp;
-        _snwprintf(cmd, sizeof cmd / sizeof *cmd - 1, L"\"%ls\" -NoProfile -ExecutionPolicy Bypass -File \"%ls\" -Folder \"%ls\" -WaitPid %lu -Restart",
-                   ps, script, q, GetCurrentProcessId());
+        _snwprintf(cmd, sizeof cmd / sizeof *cmd - 1, L"\"%ls\" -NoProfile -ExecutionPolicy Bypass -File \"%ls\" -Folder \"%ls\" -Live",
+                   ps, script, q);
         cmd[sizeof cmd / sizeof *cmd - 1] = 0;
-        if (!tu_spawn(cmd))
+        tu_installed_version_again(tu_job_had, sizeof tu_job_had, 1);
+        if (!tu_spawn_live(cmd))
         {
             snprintf(msg, size, "%s", ui_text("The tourney updater did not start: run Update Tourney.bat in the OpenSmash folder"));
             return 0;
         }
-        fprintf(stderr, "[menu] tourney update: started update.ps1, the game quits\n");
-        return 1;
+        tu_job_auto = automatic;
+        fprintf(stderr, "[menu] tourney update: update.ps1 -Live started (%s), the game goes on\n", automatic ? "by itself" : "the button");
+        return 2;
+    }
+    if (automatic)
+    {
+        snprintf(msg, size, "%s", ui_text("No tourney updater in this folder: run the tourney's setup command again"));
+        return 0;
     }
     /* (an install from before update.ps1: its Update Tourney.bat, which refuses while the game runs - started a few seconds on) */
     _snwprintf(f, MAX_PATH + 63, L"%ls\\Update Tourney.bat", q);
@@ -3363,8 +3494,13 @@ static void event(int ev, unsigned ch)
             else if (what == R_TOURNEY)
             {
                 char why[240];
-                if (tourney_update_run(why, sizeof why))
-                    quit_now();   /* (the updater waits for this game to end) */
+                int how = tu_job || tu_restart_at ? -1 : tourney_update_run(why, sizeof why, 0);
+                if (how == -1)
+                    menu_toast("The tourney update is being installed: a moment");
+                else if (how == 1)
+                    quit_now();   /* (an older install's updater, which waits for this game to end) */
+                else if (how == 2)
+                    menu_toast_for(ui_text("Installing the tourney update while you play: the game starts again by itself once it is in."), 8000);
                 else
                     menu_toast_for(why, 8000);
             }
@@ -3924,6 +4060,118 @@ static int news_frame(u64 nb, int *toggle)
     return 1;
 }
 
+#ifdef _WIN32
+/* Why the game must not start itself again now (NULL: it may): in a Local Wireless room, an online match set up or
+ * under way, in a relay room's tourney (Online > Tourney is no LDN room), or the organizer's tourney server. */
+int net_match_now(void);   /* (host.c: an online match set up or under way) */
+static const char *tu_busy(void)
+{
+    const char *server = getenv("SSBU_TOURNEY_SERVER");
+    if (server && *server && server[0] != '0')
+        return "the tourney server";
+    if (ldn_active())
+        return "in Local Wireless";
+    if (net_match_now())
+        return "an online match";
+    if (online_tourney_reachable())
+        return "in a tourney room";
+    return NULL;
+}
+
+/* (menu_frame) the install by itself at the start, the -Live updater followed, and the start again once it is in */
+static void tu_frame(ULONGLONG now, ULONGLONG first)
+{
+    char t[240], tag[64];
+    if (tu_auto_tag[0])
+    {
+        AcquireSRWLockExclusive(&tu_lock);
+        snprintf(tag, sizeof tag, "%s", tu_auto_tag);
+        tu_auto_tag[0] = 0;
+        ReleaseSRWLockExclusive(&tu_lock);
+        const char *busy = tu_busy();
+        if (tu_job || tu_restart_at)
+            ;
+        else if (now - first > 120000 || busy)
+        {   /* (late, or in a room already: only the message) */
+            fprintf(stderr, "[menu] tourney update: %s is out, not installed by itself now (%s)\n", tag, busy ? busy : "late");
+            snprintf(t, sizeof t, ui_text("Tourney update %s available: Esc > Game > Tourney update"), tag);
+            menu_toast_for(t, 10000);
+        }
+        else
+        {
+            char why[240];
+            tu_auto_mark(tag);
+            if (tourney_update_run(why, sizeof why, 1) == 2)
+            {
+                snprintf(t, sizeof t, ui_text("Tourney %s is out: installing it while you play. The game starts again by itself once it is in."), tag);
+                menu_toast_for(t, 10000);
+            }
+            else
+            {
+                fprintf(stderr, "[menu] tourney update: %s not installed by itself: %s\n", tag, why);
+                snprintf(t, sizeof t, ui_text("Tourney update %s available: Esc > Game > Tourney update"), tag);
+                menu_toast_for(t, 10000);
+            }
+        }
+    }
+    if (tu_job && WaitForSingleObject(tu_job, 0) == WAIT_OBJECT_0)
+    {
+        DWORD code = 1;
+        GetExitCodeProcess(tu_job, &code);
+        CloseHandle(tu_job);
+        tu_job = NULL;
+        char have[64];
+        tu_installed_version_again(have, sizeof have, 1);
+        fprintf(stderr, "[menu] tourney update: the updater ended (%lu): installed %s (was %s)\n", code, have[0] ? have : "none",
+                tu_job_had[0] ? tu_job_had : "none");
+        if (code != 0)
+            menu_toast_for(ui_text("The tourney update did not finish (build\\tourney_update.log says why): Esc > Game > Tourney update to try again"), 12000);
+        else if (!strcmp(have, tu_job_had))
+            menu_toast_for(ui_text("Tourney mode is up to date"), 6000);
+        else if (tu_busy() || (tu_job_auto && now - first > 6 * 60000))
+        {
+            snprintf(t, sizeof t, ui_text("Tourney %s is installed: it is used from the game's next start"), have);
+            menu_toast_for(t, 12000);
+        }
+        else
+        {
+            snprintf(t, sizeof t, ui_text("Tourney %s is installed: the game starts again in 5 seconds"), have);
+            menu_toast_for(t, 6000);
+            tu_restart_at = now + 5000;
+        }
+    }
+    static int after_fight;
+    if (tu_restart_at && now >= tu_restart_at && game_fight_on() && !game_fight_stale())
+    {   /* (a fight on this PC: started again after it, not over it) */
+        if (!after_fight)
+            menu_toast_for(ui_text("The tourney update is installed: the game starts again after this fight"), 8000);
+        after_fight = 1;
+        tu_restart_at = now + 1000;
+        return;
+    }
+    if (tu_restart_at && now >= tu_restart_at && after_fight && !tu_busy())
+    {
+        after_fight = 0;
+        menu_toast_for(ui_text("The tourney update is installed: the game starts again in 5 seconds"), 6000);
+        tu_restart_at = now + 5000;
+        return;
+    }
+    if (tu_restart_at && now >= tu_restart_at)
+    {
+        tu_restart_at = 0;
+        after_fight = 0;
+        if (tu_busy())
+        {   /* (a room joined in those seconds: not now) */
+            menu_toast_for(ui_text("The tourney update is installed: it is used from the game's next start"), 10000);
+            return;
+        }
+        fprintf(stderr, "[menu] tourney update: installed, the game starts again\n");
+        settings_restart();   /* (returns only when it could not) */
+        menu_toast_for(ui_text("The game could not start again: close it and press Play for the tourney update"), 10000);
+    }
+}
+#endif
+
 int menu_frame(int *overlay, int f3)
 {
     if (!ui_locale_initialized) ui_locale_load(display_ini_path());
@@ -3931,11 +4179,14 @@ int menu_frame(int *overlay, int f3)
     overlay_on = overlay;
 #ifdef _WIN32
     static int tourney_looked;
+    static ULONGLONG tourney_first;
     if (!tourney_looked)
     {
         tourney_looked = 1;
+        tourney_first = now;
         tu_start();   /* (a thread of its own: tourney_row) */
     }
+    tu_frame(now, tourney_first);
 #endif
     for (u32 s = 0; s < PAD_SLOTS; s++)
         pad_info(s, &pads[s]);

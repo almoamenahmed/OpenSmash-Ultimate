@@ -8,8 +8,10 @@
 #   1. first-time setup, pasted into PowerShell (no file, no parameters; settings from environment variables):
 #        [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/almoamenahmed/OpenSmash-Ultimate/releases/latest/download/tourney-setup.ps1 | iex
 #   2. "Update Tourney.bat" (launchers/): powershell.exe -File %TEMP%\tourney_update.ps1 -Pause
-#   3. the game's tourney update button: powershell.exe -NoProfile -ExecutionPolicy Bypass -File
-#        %TEMP%\tourney_update.ps1 -Folder "<OpenSmash>" -WaitPid <the game's pid> -Restart
+#   3. the game itself (v13: a newer one found as it starts, or its tourney update button): powershell.exe -NoProfile
+#        -ExecutionPolicy Bypass -File %TEMP%\tourney_update.ps1 -Folder "<OpenSmash>" -Live, hidden, its output in
+#        build\tourney_update.log; the game goes on meanwhile and starts itself again once it is installed.
+#      (v12's button: -WaitPid <the game's pid> -Restart, the game closed first.)
 # Whoever starts it from <OpenSmash>\Tourney\tourney\update.ps1 copies it to %TEMP% first and runs the copy: the update
 # replaces <OpenSmash>\Tourney\* , this file included.
 #
@@ -21,6 +23,8 @@
 #   -WaitPid <n>    wait up to 60 s for that process (the game) to exit first; without it, a running game is refused.
 #   -Restart        then start <OpenSmash>\OpenSmash.exe (the launcher), detached, unless one is open already (after a
 #                   failure too, once Enter is pressed: the game is as it was).
+#   -Live           install while the game runs (the zip's install.ps1 -Live: the running files renamed aside); no
+#                   waiting, no questions. Needs -Folder.
 #   -Pause          wait for Enter at the end (always on failure with -WaitPid), so the window stays readable.
 # Env TOURNEY_ZIP_URL: another zip (a URL or a local file) instead of the latest release's.
 # Exit code 0: installed or up to date; 1: failed or nothing to install into. Windows PowerShell 5.1, ASCII only.
@@ -31,6 +35,7 @@ function Invoke-TourneyUpdate {
         [string]$From,
         [int]$WaitPid = 0,
         [switch]$Restart,
+        [switch]$Live,
         [switch]$Pause,
         [string]$Self
     )
@@ -131,10 +136,26 @@ function Invoke-TourneyUpdate {
     $work = $null
     $root = $null
     $restarted = $false
+    # (one update at a time: a hidden one from the game may still run when the game was closed meanwhile)
+    $lock = $null
+    try {
+        $lock = New-Object System.Threading.Mutex($false, 'Local\OpenSmashTourneyUpdate')
+        $mine = $false
+        try { $mine = $lock.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $mine = $true }
+        if (-not $mine) {
+            $lock.Dispose(); $lock = $null
+            Write-Host 'Another tourney update is running (maybe from the game, in the background): wait a minute, then try again.'
+            if ($Pause) { try { [void](Read-Host 'Press Enter to close') } catch { } }
+            return 1
+        }
+    } catch { $lock = $null }
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         Write-Host 'OpenSmash tourney mode: update / setup'
-        if ($WaitPid -gt 0) {
+        if ($Live) {
+            Write-Host "($((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')), from the game: installed while it runs)"
+            if (-not $Folder) { throw '-Live needs -Folder.' }
+        } elseif ($WaitPid -gt 0) {
             Write-Host 'Waiting for the game to close...'
             $end = (Get-Date).AddSeconds(60)
             while ((Get-Date) -lt $end -and ((Get-Process -Id $WaitPid -ErrorAction SilentlyContinue) -or (Game-Running))) {
@@ -173,7 +194,7 @@ function Invoke-TourneyUpdate {
             Write-Host 'OpenSmash was not found. Install OpenSmash itself first, with its own launcher (OpenSmash.exe):'
             Write-Host '  https://github.com/OpenSmash-Ultimate/OpenSmash-Ultimate/releases - see its docs/INSTALL.md (it needs your own game dump).'
             Write-Host 'Build/play it once, then run this again.'
-            if ($WaitPid -le 0 -and [Environment]::UserInteractive) {
+            if ($WaitPid -le 0 -and -not $Live -and [Environment]::UserInteractive) {
                 Write-Host ''
                 Write-Host 'Already installed in another folder? Choose it in the window that opens (Cancel to stop).'
                 $out = @(& (PS-Exe) -NoProfile -ExecutionPolicy Bypass -File $inst -Find -Pick)
@@ -194,7 +215,7 @@ function Invoke-TourneyUpdate {
         if ($same) {
             Write-Host 'Already up to date: nothing to install.'
         } else {
-            $rc = Run-Install $inst @('-Folder', $root)
+            $rc = Run-Install $inst $(if ($Live) { @('-Folder', $root, '-Live') } else { @('-Folder', $root) })
             if ($rc -ne 0) { throw 'The install did not finish (see above). Nothing else was changed.' }
         }
 
@@ -213,11 +234,11 @@ function Invoke-TourneyUpdate {
         if (-not $same) {
             Write-Host "Done. $new is installed in $root."
             if (-not $hadMark) {
-                Write-Host '  Updates: the tourney update button in the game''s menu (Esc), or "Update Tourney.bat" in that folder.'
+                Write-Host '  Updates: by themselves when the game starts, or the Update Tourney shortcut on the desktop.'
                 Write-Host "  Organizer: ""Tourney Server.bat"" is in $keep."
             }
         }
-        if ($Restart) { $restarted = $true; Start-Launcher $root }
+        if ($Restart -and -not $Live) { $restarted = $true; Start-Launcher $root }
         $code = 0
     } catch {
         Write-Host ''
@@ -225,12 +246,13 @@ function Invoke-TourneyUpdate {
         $code = 1
     } finally {
         if ($work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
-        if ($Pause -or ($code -ne 0 -and $WaitPid -gt 0)) {
+        if ($lock) { try { $lock.ReleaseMutex() } catch { }; $lock.Dispose() }
+        if (-not $Live -and ($Pause -or ($code -ne 0 -and $WaitPid -gt 0))) {
             Write-Host ''
             try { [void](Read-Host 'Press Enter to close') } catch { }
         }
         # (the game closed itself for this: back to the launcher after a failure too, the game as it was)
-        if ($Restart -and -not $restarted -and $root -and -not (Game-Running)) { try { Start-Launcher $root } catch { } }
+        if ($Restart -and -not $Live -and -not $restarted -and $root -and -not (Game-Running)) { try { Start-Launcher $root } catch { } }
     }
     return $code
 }
@@ -247,7 +269,7 @@ if ($tuFile) {
         if ($tuA -notmatch '^-(\w+):?(.*)$') { continue }
         $tuName = $Matches[1]; $tuVal = $Matches[2]
         switch ($tuName) {
-            { $_ -in 'Restart', 'Pause' } { $tuArgs[$tuName] = $true; break }
+            { $_ -in 'Restart', 'Live', 'Pause' } { $tuArgs[$tuName] = $true; break }
             { $_ -in 'Folder', 'From', 'WaitPid' } {
                 if (-not $tuVal -and $tuI + 1 -lt $tuList.Count -and "$($tuList[$tuI + 1])" -notmatch '^-[A-Za-z]') { $tuI++; $tuVal = "$($tuList[$tuI])" }
                 if ($tuVal) { if ($tuName -eq 'WaitPid') { $tuArgs[$tuName] = [int]$tuVal } else { $tuArgs[$tuName] = $tuVal } }

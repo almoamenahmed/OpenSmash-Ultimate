@@ -149,8 +149,9 @@ jobs:
           Uninstall
             Double-click "Uninstall Tourney.bat": your original files come back.
 
-          Updates: the tourney update button in the game's menu (Esc), or double-click "Update Tourney.bat"
-            in your OpenSmash folder (Install puts it there): it downloads the latest tourney zip and installs it.
+          Updates: they install by themselves when you press Play (the game restarts once). Or the
+            "Update Tourney" shortcut on the desktop, the tourney update button in the game's menu (Esc), or
+            "Update Tourney.bat" in your OpenSmash folder (Install puts it there).
             The unzipped files are kept in <OpenSmash>\Tourney (Tourney Server.bat for the organizer).
 
           After an OpenSmash update, run "Update Tourney.bat" again. If it says the tourney build
@@ -187,6 +188,6 @@ jobs:
           First time (OpenSmash installed with its launcher): open PowerShell and paste
           [Net.ServicePointManager]::SecurityProtocol = 'Tls12'; irm https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/tourney-setup.ps1 | iex
           (or download OpenSmash-Tourney.zip, unzip it, double-click Install Tourney.bat). Then start OpenSmash as usual, join the room, Online > Tourney.
-          Updates: the tourney update button in the game's menu (Esc), or Update Tourney.bat in the OpenSmash folder.
+          Updates: by themselves when you press Play (the game restarts once), or the Update Tourney shortcut on the desktop.
           Always the newest: https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/OpenSmash-Tourney.zip" \
             OpenSmash-Tourney.zip tourney-setup.ps1 SHA256SUMS

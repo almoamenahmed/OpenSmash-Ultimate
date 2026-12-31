@@ -21,9 +21,17 @@ does below, and keeps the unzipped files in `<OpenSmash>\Tourney` (`Tourney Serv
 
 ### Updating
 
-- **In the game:** the tourney update button in the game's menu (Esc / Home button). The game starts the updater and
-  closes; the updater waits for it, installs the newest tourney version if there is one, and starts the OpenSmash launcher again
-  (when it is not still open).
+- **On Play (v13 and later, by itself):** when the game starts and a newer tourney version is out (found in its first two
+  minutes, not while in Local Wireless), it installs it in the background while you play (no window; the output in
+  `build\tourney_update.log`): the running `build\ssbu.exe` is renamed aside and the new one put in its place. Once it is
+  in, the game starts itself again (as the settings' "Restart now", which the launcher follows) - after a fight that is on,
+  not in a Local Wireless or tourney room, an online match or the organizer's server game, and within six minutes of the start; else the new version is used from the next start. A failure is
+  shown and changes nothing. Each release is tried by itself once per 30 minutes (`build\tourney_auto.txt`);
+  `SSBU_TOURNEY_UPDATE_AUTO=0`: only the message. The game's tourney update button (below) does the same on request.
+- **Desktop shortcut:** the install puts **Update Tourney** on the desktop (`Update Tourney.bat`, below; the uninstall
+  removes it; `TOURNEY_NO_SHORTCUT=1`: none) - an update without starting the game.
+- **In the game:** the tourney update button in the game's menu (Esc / Home button, Game page): installs the newest
+  version while you play, as above, then the game starts again (v12's button closed the game first).
 - **Or** double-click `Update Tourney.bat` in the OpenSmash folder. Both run `<OpenSmash>\Tourney\tourney\update.ps1`
   (copied to `%TEMP%` first, as the update replaces it); without it, the bat downloads the newest one.
 - Running the one-command setup again does the same.
