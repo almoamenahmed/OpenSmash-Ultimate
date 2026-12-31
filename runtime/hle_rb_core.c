@@ -6654,6 +6654,19 @@ static int quit_notice_qp_end(int h, double now, double end, double held_at, int
     if (left_at > 0 && left_at >= end - QUIT_QP_END_MS && d <= QUIT_QP_END_FRAMES) return QUIT_HELD_DROP;
     return now - held_at < QUIT_QP_LEFT_WAIT_MS ? QUIT_HELD_KEEP : h;
 }
+/* (tourney v14, SSBU_TOURNEY_END_NOERR) A Tourney rollback 1-on-1 (Online > Tourney, melee mode 24): the loser's game
+ * clicks through its results first and leaves the match's session; the winner's game, still on its results, queues -987
+ * (-0x3db) from main+0x167ff84 (2026-12-31 night: 3.6 s after the fight's end) and at the results' end takes it as a
+ * connection error: back to the main menu, the tourney left (201/11) - its win made a forfeit by the server. As Battle
+ * Arena's -984 (quit_notice_room_end_drop): the tourney's session (NEX, the bracket) goes on after the match's, so that
+ * code from that caller is dropped within QUIT_TOURNEY_END_MS of such a fight's normal end, this game's own relay link
+ * alive. Any other code, caller or time is queued as before. */
+#define QUIT_TOURNEY_END_MS 60000.0
+static int quit_notice_tourney_end_drop(double now, double tourney_end, int code, int from_session_left, double link_ago) {
+    if (tourney_end <= 0 || !from_session_left || code != -0x3db) return 0;
+    if (now < tourney_end || now - tourney_end > QUIT_TOURNEY_END_MS) return 0;
+    return link_ago >= 0 && link_ago <= QUIT_NOTICE_LINK_MS;
+}
 /* QUIT_NOTICE_063 end */
 void menu_toast_for(const char *text, unsigned ms);   /* (gpu_menu.c) */
 double net_heard_ago(u32 ip);   /* (hle_net.c, net.h) */
@@ -6720,6 +6733,8 @@ static DWORD WINAPI quit_self(LPVOID arg) {   /* (TEST: SSBU_TEST_QUIT_AT_END) *
 #define QUIT_STATION_GONE_2 0x71016cfc44ull
 #define QUIT_STATION_GONE_3 0x71016cbc9cull
 #define QUIT_ARENA_STATION_LEFT 0x71016b3d18ull   /* (0.6.2: 13.0.5 main+0x16b3bc0's call, -0x3d8: quit_notice_room_end_drop) */
+#define QUIT_TOURNEY_SESSION_LEFT 0x710167ff84ull   /* (tourney v14: -0x3db after a Tourney fight, quit_notice_tourney_end_drop) */
+static volatile double quit_tourney_end_ms;   /* (a Tourney rollback fight's normal end, quit_watch_arm; 0 none) */
 static GuestFn *quit_errq_orig;
 /* (10/12 night) The hold (quit_notice.h quit_notice_hold): the station handler's error that comes before the notice is
  * decided (~0.45 s after the fight's end, the other game already gone) is kept here, not queued; the game's thread looks at
@@ -6790,6 +6805,16 @@ static void quit_held_tick(Cpu *c) {   /* (the game's thread, each frame end) */
 }
 static void quit_errq_hook(Cpu *c) {
     u64 lr = c->x[30]; int code = (int)(i32)(u32)c->x[1];
+    if (lr == QUIT_TOURNEY_SESSION_LEFT) {   /* (tourney v14: the other game left the Tourney match's session first) */
+        const char *e = getenv("SSBU_TOURNEY_END_NOERR");
+        double now = now_ms(), end = quit_tourney_end_ms, link = net_link_heard_ms();
+        if (!(e && *e == '0') && quit_notice_tourney_end_drop(now, end, code, 1, link)) {
+            fprintf(stderr, "[rb] tourney: the game's network error (code %d, w2 %u, w3 %u) %.2f s after the Tourney fight's normal end not queued: "
+                            "the other game left the match's session first; the tourney goes on (SSBU_TOURNEY_END_NOERR; this game's relay answered %.0f ms ago)\n",
+                    code, (unsigned)(c->x[2] & 0xff), (unsigned)(c->x[3] & 0xff), (now - end) / 1000, link);
+            return;
+        }
+    }
     if (lr == QUIT_ARENA_STATION_LEFT) {   /* (0.6.2: a Battle Arena's session ended by the other game first, after a normal fight end) */
         const char *e = getenv("SSBU_ARENA_END_NOERR");
         double now = now_ms(), end = quit_room_end_ms, link = net_link_heard_ms();
@@ -6834,12 +6859,14 @@ static void quit_watch_arm(void) {
     LONG gen = InterlockedIncrement(&quit_gen);
     AcquireSRWLockExclusive(&quit_lock); quit_decided = 0; quit_gone_end = 0; quit_end_ms = 0; quit_before_ms = 10000; quit_late_ms = 20000; quit_rb_end = 0; ReleaseSRWLockExclusive(&quit_lock);
     quit_room_end_ms = 0;
+    quit_tourney_end_ms = 0;
     int p = 1 - net_local;
     if (net_n != 2 || net_local < 0 || net_local > 1 || !online_peer_ip) return;   /* (1-on-1 only) */
     if (net_self_cut || (net_gone_after[p] && net_gone_shown[p])) {
         fprintf(stderr, "[rb] quit notice: no watch: the other game was gone before this fight's end (its box said so)\n");
         return;
     }
+    if (!online_lw && online_hdr[0] == TOURNEY_MELEE) quit_tourney_end_ms = now_ms();   /* (a normal end, both games up: quit_notice_tourney_end_drop) */
     {   /* (0.6.2) Quickplay only: in a Battle Arena or a Local Wireless room both games fall silent to each other after every
          * normal end (QUIT_NOTICE_062 quit_notice_armed_for). SSBU_QUIT_NOTICE_ROOMS=1: watched there too, as 0.6.0/0.6.1. */
         const char *r = getenv("SSBU_QUIT_NOTICE_ROOMS");
@@ -6870,6 +6897,7 @@ static void quit_watch_arm_gn(void) {
     LONG gen = InterlockedIncrement(&quit_gen);
     AcquireSRWLockExclusive(&quit_lock); quit_decided = 0; quit_gone_end = 0; quit_end_ms = 0; quit_before_ms = 1500; quit_late_ms = QUIT_NOTICE_LATE_GN_MS; quit_rb_end = 0; ReleaseSRWLockExclusive(&quit_lock);
     quit_room_end_ms = 0;
+    quit_tourney_end_ms = 0;
     if (n != 1) { fprintf(stderr, "[rb] quit notice: no watch: %d other games heard at this fight's end (the game's own netcode)\n", n); return; }
     {   const char *r = getenv("SSBU_QUIT_NOTICE_ROOMS");   /* (0.6.2: Quickplay only, as quit_watch_arm) */
         u8 mode = ld8(MELEE_INFO);

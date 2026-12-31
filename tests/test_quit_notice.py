@@ -176,6 +176,16 @@ int main(void) {
         CHECK(quit_notice_qp_end(QUIT_HELD_QUEUE, err + 600, end, err, -0x3dd, 1, 1, ef, end + 80, ef, err + 590, 2600) == QUIT_HELD_QUEUE);         /* (own link in doubt) */
         CHECK(quit_notice_qp_end(QUIT_HELD_QUEUE, err + 600, end, err, -0x3dd, 1, 1, ef, end + 80, ef, err + 590, -1) == QUIT_HELD_QUEUE);
     }
+    /* (tourney v14) a Tourney fight's normal end: -0x3db from the session-left caller dropped within 60 s, own link alive */
+    CHECK(quit_notice_tourney_end_drop(end + 3600, end, -0x3db, 1, 300) == 1);    /* (the 12/31 night: 3.6 s into the results) */
+    CHECK(quit_notice_tourney_end_drop(end + 60000, end, -0x3db, 1, 300) == 1);
+    CHECK(quit_notice_tourney_end_drop(end + 60001, end, -0x3db, 1, 300) == 0);   /* (late: queued as before) */
+    CHECK(quit_notice_tourney_end_drop(end - 10, end, -0x3db, 1, 300) == 0);      /* (before the end) */
+    CHECK(quit_notice_tourney_end_drop(end + 3600, 0, -0x3db, 1, 300) == 0);      /* (no Tourney fight ended normally) */
+    CHECK(quit_notice_tourney_end_drop(end + 3600, end, -0x3dd, 1, 300) == 0);    /* (another code) */
+    CHECK(quit_notice_tourney_end_drop(end + 3600, end, -0x3db, 0, 300) == 0);    /* (another caller) */
+    CHECK(quit_notice_tourney_end_drop(end + 3600, end, -0x3db, 1, 2600) == 0);   /* (own link in doubt) */
+    CHECK(quit_notice_tourney_end_drop(end + 3600, end, -0x3db, 1, -1) == 0);
     puts("ok");
     return 0;
 }
@@ -332,6 +342,24 @@ class QuitNoticeWiring(unittest.TestCase):
         self.assertLess(left.index('net_left_heard_ms[l.player] = now_ms();'), left.index('if (!S.in_fight) {'))
         hold = core[core.index('static int quit_hold(Cpu *c, LONG gen, int code) {'):]
         self.assertIn('quit_held_e[k].lr = c->x[30];', hold[:hold.index('\n}\n')])
+
+    def test_tourney_end_drop_wiring(self):
+        """(tourney v14) SSBU_TOURNEY_END_NOERR: the -0x3db of main+0x167ff84 after a Tourney fight's normal end is not
+        queued; the end is noted by quit_watch_arm only once the other game was up at the end, and cleared by every arm."""
+        core = read('runtime/hle_rb_core.c')
+        self.assertIn('static int quit_notice_tourney_end_drop(', block_063())
+        self.assertIn('#define QUIT_TOURNEY_SESSION_LEFT 0x710167ff84ull', core)
+        hook = core[core.index('static void quit_errq_hook(Cpu *c) {'):]
+        hook = hook[:hook.index('\n}\n')]
+        self.assertIn('if (lr == QUIT_TOURNEY_SESSION_LEFT) {', hook)
+        self.assertIn('getenv("SSBU_TOURNEY_END_NOERR")', hook)
+        self.assertLess(hook.index('quit_notice_tourney_end_drop('), hook.index('quit_errq_orig(c);'))
+        arm = core[core.index('static void quit_watch_arm(void) {'):]
+        arm = arm[:arm.index('\n}\n')]
+        self.assertLess(arm.index('quit_tourney_end_ms = 0;'), arm.index('if (net_self_cut ||'))
+        self.assertLess(arm.index('if (net_self_cut ||'), arm.index('online_hdr[0] == TOURNEY_MELEE) quit_tourney_end_ms = now_ms();'))
+        gn = core[core.index('static void quit_watch_arm_gn(void) {'):]
+        self.assertIn('quit_tourney_end_ms = 0;', gn[:gn.index('\n}\n')])
 
     def test_record_hook_named_for_the_watchdog(self):
         """(0.6.2) The match set-up's record hook names each wait for a freeze report (watchdog_note)."""

@@ -58,6 +58,9 @@ does below, and keeps the unzipped files in `<OpenSmash>\Tourney` (`Tourney Serv
 - **Players:** a relay room holds 24 (the host's game is one). The organizer's server takes up to 16 in one bracket
   (`SSBU_T201_PLAYERS=16`) and starts the smallest bracket of 8, 16 that holds who joined (`SSBU_T201_FIT=0`: always
   16); the made-up players are byes, one a match. The friend's relay needs v10 too for more than 8 in the room.
+- **After a match (v14):** the loser's game leaving the match first used to make the winner's game, still on its results,
+  take a connection error (-987) at the results' end and leave the tourney - its win then a forfeit. That error is no
+  longer queued within a minute of a Tourney fight's normal end (`SSBU_TOURNEY_END_NOERR=0`: as before).
 - **Uninstall:** `Uninstall Tourney.bat` puts `build\pre-tourney` back and removes `build\tourney.txt`.
 - **After an OpenSmash update** (which puts its own runtime back): run `Install Tourney.bat` again. It refuses if the
   new version does not match - nothing changes then; wait for a new tourney zip.
