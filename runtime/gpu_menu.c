@@ -4062,13 +4062,16 @@ static int news_frame(u64 nb, int *toggle)
 
 #ifdef _WIN32
 /* Why the game must not start itself again now (NULL: it may): in a Local Wireless room, an online match set up or
- * under way, in a relay room's tourney (Online > Tourney is no LDN room), or the organizer's tourney server. */
+ * under way, in a relay room's tourney (Online > Tourney is no LDN room), the organizer's tourney server, or the game
+ * hosting the relay room (its restart would drop every member: the new version is used from its next start). */
 int net_match_now(void);   /* (host.c: an online match set up or under way) */
 static const char *tu_busy(void)
 {
     const char *server = getenv("SSBU_TOURNEY_SERVER");
     if (server && *server && server[0] != '0')
         return "the tourney server";
+    if (net_hosting())
+        return "hosting the room";   /* (the relay's host: a restart drops every member) */
     if (ldn_active())
         return "in Local Wireless";
     if (net_match_now())

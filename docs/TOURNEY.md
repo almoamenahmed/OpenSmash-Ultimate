@@ -25,7 +25,7 @@ does below, and keeps the unzipped files in `<OpenSmash>\Tourney` (`Tourney Serv
   minutes, not while in Local Wireless), it installs it in the background while you play (no window; the output in
   `build\tourney_update.log`): the running `build\ssbu.exe` is renamed aside and the new one put in its place. Once it is
   in, the game starts itself again (as the settings' "Restart now", which the launcher follows) - after a fight that is on,
-  not in a Local Wireless or tourney room, an online match or the organizer's server game, and within six minutes of the start; else the new version is used from the next start. A failure is
+  not in a Local Wireless or tourney room, an online match, the organizer's server game or the game hosting the relay room, and within six minutes of the start; else the new version is used from the next start. A failure is
   shown and changes nothing. Each release is tried by itself once per 30 minutes (`build\tourney_auto.txt`);
   `SSBU_TOURNEY_UPDATE_AUTO=0`: only the message. The game's tourney update button (below) does the same on request.
 - **Desktop shortcut:** the install puts **Update Tourney** on the desktop (`Update Tourney.bat`, below; the uninstall
